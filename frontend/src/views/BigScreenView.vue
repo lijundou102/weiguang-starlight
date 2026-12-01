@@ -21,6 +21,7 @@ const qrDataUrl = ref('')
 const spotlightStar = ref(null)
 const newConstellationBanner = ref(null)
 
+const MAX_QUEUE_LENGTH = 15
 const queue = []
 let processing = false
 let spotlightTimer = null
@@ -79,8 +80,11 @@ async function processQueue() {
 watch(
   () => starStore.lastStreamStar,
   (star) => {
-    if (!star) return
+    if (!star || star.id == null) return
     if (!queue.some((s) => s.id === star.id) && spotlightStar.value?.id !== star.id) {
+      if (queue.length >= MAX_QUEUE_LENGTH) {
+        queue.splice(0, queue.length - MAX_QUEUE_LENGTH + 1)
+      }
       queue.push(star)
       processQueue()
     }

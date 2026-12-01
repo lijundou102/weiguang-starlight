@@ -5,6 +5,9 @@ import { notFound, errorHandler } from './middleware/errorHandler.js'
 
 const app = express()
 
+// 适配 Render 等反向代理，确保 req.ip 获取真实客户端 IP
+app.set('trust proxy', 1)
+
 // 解析允许的跨域来源：CORS_ORIGIN 支持逗号分隔多个域名（如 https://your-app.vercel.app,http://localhost:5173）
 const allowedOrigins = (process.env.CORS_ORIGIN || '')
   .split(',')

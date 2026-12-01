@@ -124,6 +124,7 @@ function fallbackAnalyze(content) {
     themeTag,
     aiReply: pick(FALLBACK_REPLIES[emotion]),
     source: 'fallback',
+    aiFallback: true,
   }
 }
 
@@ -157,11 +158,13 @@ export async function analyzeStar(content) {
       themeTag: '自我疗愈',
       aiReply: null,
       source: 'local-crisis',
+      aiFallback: false,
     }
   }
 
   // 未启用 LLM 时直接使用本地高质量 fallback
   if (!isLLMEnabled()) {
+    console.info('[ai.service] analyzeStar triggered local fallback (LLM_API_KEY not configured)')
     return fallbackAnalyze(content)
   }
 
@@ -187,9 +190,10 @@ export async function analyzeStar(content) {
       themeTag,
       aiReply,
       source: 'llm',
+      aiFallback: false,
     }
   } catch (err) {
-    console.warn('[ai.service] LLM analyzeStar failed, degrading to fallback:', err.message)
+    console.warn('[ai.service] LLM analyzeStar failed, degrading to local fallback (aiFallback=true):', err.message)
     return fallbackAnalyze(content)
   }
 }
@@ -341,18 +345,19 @@ const COMMENT_MODERATION_PROMPT = `你是「微光星空」校园匿名善意社
 /**
  * 留言双层安全审核：
  * - 第一层（本地毫秒级）：高危自伤词 → CRISIS；辱骂/攻击词 → UNFRIENDLY
- * - 第二层（AI 友善度快速判定，5 秒超时）：超时或异常自动放行 SAFE，绝不卡顿
- * @returns {Promise<{ decision: 'SAFE' | 'UNFRIENDLY' | 'CRISIS' }>}
+ * - 第二层（AI 友善度快速判定，5 秒超时）：超时、报错或未配置 Key 自动降级放行 SAFE 并附带 aiFallback: true
+ * @returns {Promise<{ decision: 'SAFE' | 'UNFRIENDLY' | 'CRISIS', aiFallback: boolean }>}
  */
 export async function moderateComment(content) {
   if (detectLocalCrisis(content)) {
-    return { decision: 'CRISIS' }
+    return { decision: 'CRISIS', aiFallback: false }
   }
   if (ABUSE_KEYWORDS.some((kw) => content.includes(kw))) {
-    return { decision: 'UNFRIENDLY' }
+    return { decision: 'UNFRIENDLY', aiFallback: false }
   }
   if (!isLLMEnabled()) {
-    return { decision: 'SAFE' }
+    console.info('[ai.service] moderateComment triggered local fallback (LLM_API_KEY not configured)')
+    return { decision: 'SAFE', aiFallback: true }
   }
 
   try {
@@ -366,11 +371,11 @@ export async function moderateComment(content) {
     )
     const verdict = parsed?.verdict
     if (verdict === 'CRISIS' || verdict === 'UNFRIENDLY') {
-      return { decision: verdict }
+      return { decision: verdict, aiFallback: false }
     }
-    return { decision: 'SAFE' }
+    return { decision: 'SAFE', aiFallback: false }
   } catch (err) {
-    console.warn('[ai.service] LLM moderateComment degraded to SAFE:', err.message)
-    return { decision: 'SAFE' }
+    console.warn('[ai.service] LLM moderateComment degraded to local fallback SAFE (aiFallback=true):', err.message)
+    return { decision: 'SAFE', aiFallback: true }
   }
 }

@@ -25,6 +25,28 @@ export const useStarStore = defineStore('stars', () => {
 
   let es = null
   let connectedOnce = false
+  let reconnecting = false
+  const seenCommentIds = new Set()
+
+  function rememberCommentId(id) {
+    if (id == null) return
+    if (seenCommentIds.size >= 500) {
+      const oldest = seenCommentIds.values().next().value
+      seenCommentIds.delete(oldest)
+    }
+    seenCommentIds.add(id)
+  }
+
+  function dedupeById(list = []) {
+    const seen = new Set()
+    const out = []
+    for (const item of list) {
+      if (!item || item.id == null || seen.has(item.id)) continue
+      seen.add(item.id)
+      out.push(item)
+    }
+    return out
+  }
 
   const total = computed(() => stars.value.length)
   const todayCount = computed(() => {
@@ -38,13 +60,18 @@ export const useStarStore = defineStore('stars', () => {
   const isLit = (id) => litIds.value.has(id)
 
   function upsert(star) {
-    const { litByMe, comments, ...data } = star
+    if (!star || star.id == null) return false
+    const { litByMe, comments, aiFallback, ...data } = star
     const i = stars.value.findIndex((s) => s.id === data.id)
     if (i >= 0) stars.value[i] = { ...stars.value[i], ...data }
     else stars.value.push(data)
     if (litByMe) markLit(data.id)
-    if (Array.isArray(comments) && selectedId.value === data.id) {
-      selectedComments.value = comments
+    if (Array.isArray(comments)) {
+      const cleanComments = dedupeById(comments)
+      for (const c of cleanComments) rememberCommentId(c.id)
+      if (selectedId.value === data.id) {
+        selectedComments.value = cleanComments
+      }
     }
     if (data.constellation?.id) {
       const c = constellations.value.find((item) => item.id === data.constellation.id)
@@ -57,12 +84,15 @@ export const useStarStore = defineStore('stars', () => {
   }
 
   function upsertConstellation(c) {
-    const i = constellations.value.findIndex((item) => item.id === c.id)
-    if (i >= 0) constellations.value[i] = c
-    else constellations.value.push(c)
-    const ids = new Set((c.stars || []).map((s) => s.id))
+    if (!c || c.id == null) return false
+    const normalized = { ...c, stars: dedupeById(c.stars || []) }
+    normalized.starCount = normalized.stars.length
+    const i = constellations.value.findIndex((item) => item.id === normalized.id)
+    if (i >= 0) constellations.value[i] = normalized
+    else constellations.value.push(normalized)
+    const ids = new Set(normalized.stars.map((s) => s.id))
     for (const s of stars.value) {
-      if (ids.has(s.id)) s.constellation = { id: c.id, name: c.name, themeTag: c.themeTag }
+      if (ids.has(s.id)) s.constellation = { id: normalized.id, name: normalized.name, themeTag: normalized.themeTag }
     }
     return i < 0
   }
@@ -92,13 +122,17 @@ export const useStarStore = defineStore('stars', () => {
 
   function appendCommentLocal(starId, comment, commentCount) {
     if (typeof commentCount === 'number') setCommentCount(starId, commentCount)
-    if (selectedId.value !== starId) return false
+    if (!comment || comment.id == null) return false
+    const alreadySeen = seenCommentIds.has(comment.id)
+    rememberCommentId(comment.id)
+    if (selectedId.value !== starId) return !alreadySeen
     if (selectedComments.value.some((c) => c.id === comment.id)) return false
     selectedComments.value.push(comment)
-    return true
+    return !alreadySeen
   }
 
   function removeCommentLocal(starId, commentId, commentCount) {
+    seenCommentIds.delete(commentId)
     if (typeof commentCount === 'number') setCommentCount(starId, commentCount)
     if (selectedId.value === starId) {
       selectedComments.value = selectedComments.value.filter((c) => c.id !== commentId)
@@ -116,18 +150,29 @@ export const useStarStore = defineStore('stars', () => {
     litIds.value = new Set()
   }
 
-  async function fetchStars() {
-    loading.value = true
+  async function fetchStars({ silent = false } = {}) {
+    if (!silent) loading.value = true
     try {
-      stars.value = await starsApi.listStars()
+      const list = await starsApi.listStars()
+      const clean = dedupeById(list)
+      stars.value = clean
       loaded.value = true
+      if (selectedId.value != null) {
+        const stillExists = clean.some((s) => s.id === selectedId.value)
+        if (!stillExists) clearSelection()
+        else if (silent) refreshSelected().catch(() => {})
+      }
     } finally {
-      loading.value = false
+      if (!silent) loading.value = false
     }
   }
 
   async function fetchConstellations() {
-    constellations.value = await constellationsApi.listConstellations()
+    const list = await constellationsApi.listConstellations()
+    constellations.value = dedupeById(list).map((c) => ({
+      ...c,
+      stars: dedupeById(c.stars || []),
+    }))
   }
 
   async function fetchPresets() {
@@ -217,6 +262,9 @@ export const useStarStore = defineStore('stars', () => {
     es = new EventSource(starsApi.STREAM_URL)
 
     es.addEventListener('connected', (e) => {
+      const isReconnect = connectedOnce || reconnecting
+      connectedOnce = true
+      reconnecting = false
       streamStatus.value = 'open'
       try {
         const d = JSON.parse(e.data)
@@ -224,11 +272,10 @@ export const useStarStore = defineStore('stars', () => {
       } catch {
         /* ignore */
       }
-      if (connectedOnce) {
-        fetchStars().catch(() => {})
+      if (isReconnect) {
+        fetchStars({ silent: true }).catch(() => {})
         fetchConstellations().catch(() => {})
       }
-      connectedOnce = true
     })
     es.addEventListener('presence:count', (e) => {
       const { onlineCount: count } = JSON.parse(e.data)
@@ -236,7 +283,7 @@ export const useStarStore = defineStore('stars', () => {
     })
     es.addEventListener('star:new', (e) => {
       const star = JSON.parse(e.data)
-      if (upsert(star)) lastStreamStar.value = star
+      if (star?.id != null && upsert(star)) lastStreamStar.value = star
     })
     es.addEventListener('star:light', (e) => {
       const { starId, lightCount } = JSON.parse(e.data)
@@ -248,7 +295,7 @@ export const useStarStore = defineStore('stars', () => {
     })
     es.addEventListener('star:comment', (e) => {
       const { starId, comment, commentCount } = JSON.parse(e.data)
-      if (appendCommentLocal(starId, comment, commentCount)) {
+      if (comment?.id != null && appendCommentLocal(starId, comment, commentCount)) {
         lastNewComment.value = { starId, comment }
       }
     })
@@ -258,9 +305,10 @@ export const useStarStore = defineStore('stars', () => {
     })
     es.addEventListener('constellation:new', (e) => {
       const c = JSON.parse(e.data)
-      if (upsertConstellation(c)) lastNewConstellation.value = c
+      if (c?.id != null && upsertConstellation(c)) lastNewConstellation.value = c
     })
     es.onerror = () => {
+      reconnecting = true
       streamStatus.value = 'reconnecting'
     }
   }
@@ -269,6 +317,7 @@ export const useStarStore = defineStore('stars', () => {
     es?.close()
     es = null
     connectedOnce = false
+    reconnecting = false
     streamStatus.value = 'idle'
   }
 

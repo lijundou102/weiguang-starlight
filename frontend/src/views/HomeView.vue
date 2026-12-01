@@ -1,7 +1,7 @@
 <script setup>
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ListChecks, Sparkles } from '@lucide/vue'
+import { ListChecks, LoaderCircle, Sparkles } from '@lucide/vue'
 import StarField from '@/components/StarField.vue'
 import TopBar from '@/components/TopBar.vue'
 import StarCard from '@/components/StarCard.vue'
@@ -25,9 +25,63 @@ const starStore = useStarStore()
 const microStore = useMicroActionStore()
 const ui = useUiStore()
 
+const ONBOARD_STORAGE_KEY = 'weiguang_onboarded'
+
 const field = ref(null)
 const receipt = ref(null)
+const showColdStartHint = ref(false)
+const showOnboardHint = ref(false)
+
 let receiptTimer = null
+let coldStartTimer = null
+let onboardTimer = null
+let unmounted = false
+
+function dismissOnboard() {
+  showOnboardHint.value = false
+  clearTimeout(onboardTimer)
+  window.removeEventListener('pointerdown', dismissOnboard)
+  window.removeEventListener('wheel', dismissOnboard)
+}
+
+function maybeTriggerOnboard() {
+  if (unmounted) return
+  try {
+    if (localStorage.getItem(ONBOARD_STORAGE_KEY)) return
+    localStorage.setItem(ONBOARD_STORAGE_KEY, '1')
+  } catch {
+    return
+  }
+  showOnboardHint.value = true
+  onboardTimer = setTimeout(dismissOnboard, 5000)
+  window.addEventListener('pointerdown', dismissOnboard, { passive: true, once: true })
+  window.addEventListener('wheel', dismissOnboard, { passive: true, once: true })
+}
+
+async function fetchStarsWithRetry(maxRetries = 2) {
+  let lastErr = null
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (unmounted) return
+    let timeoutId
+    try {
+      await Promise.race([
+        starStore.fetchStars(),
+        new Promise((_, reject) => {
+          timeoutId = setTimeout(() => reject(new Error('服务唤醒超时')), 22000)
+        }),
+      ])
+      return
+    } catch (err) {
+      lastErr = err
+      if (attempt < maxRetries && !unmounted) {
+        await new Promise((r) => setTimeout(r, 1500))
+      }
+    } finally {
+      clearTimeout(timeoutId)
+    }
+  }
+  throw lastErr
+}
 
 async function applyFocusQuery() {
   const focusId = Number(route.query.focus)
@@ -40,24 +94,41 @@ async function applyFocusQuery() {
 }
 
 onMounted(async () => {
-  await auth.init()
+  if (!starStore.loaded) {
+    coldStartTimer = setTimeout(() => {
+      if (!starStore.loaded && !unmounted) showColdStartHint.value = true
+    }, 3000)
+  }
+
+  const authPromise = auth.init().catch(() => {})
   starStore.connectStream()
+
   try {
+    await fetchStarsWithRetry(2)
+    clearTimeout(coldStartTimer)
+    showColdStartHint.value = false
+    maybeTriggerOnboard()
+
     await Promise.all([
-      starStore.fetchStars(),
-      starStore.fetchConstellations(),
-      starStore.fetchPresets(),
-      microStore.fetchToday(),
+      authPromise,
+      starStore.fetchConstellations().catch(() => {}),
+      starStore.fetchPresets().catch(() => {}),
+      microStore.fetchToday().catch(() => {}),
     ])
     await applyFocusQuery()
   } catch (e) {
-    ui.toast(`星空加载失败：${e.message}`, 'error', 5000)
+    clearTimeout(coldStartTimer)
+    showColdStartHint.value = false
+    if (!unmounted) ui.toast(`星空加载失败：${e.message}`, 'error', 5000)
   }
 })
 
 onBeforeUnmount(() => {
+  unmounted = true
   starStore.disconnectStream()
   clearTimeout(receiptTimer)
+  clearTimeout(coldStartTimer)
+  dismissOnboard()
 })
 
 // 账号切换：重置「已点亮」记录，刷新当前选中星与今日微行动完成态
@@ -185,6 +256,27 @@ function closeReceipt() {
       class="pointer-events-none fixed inset-x-0 bottom-0 z-30 flex flex-col items-center gap-3 pb-[calc(env(safe-area-inset-bottom)+1.5rem)] sm:pb-8"
       :class="(starStore.selectedId != null || ui.constellationOpen || ui.microActionOpen) && 'max-md:hidden'"
     >
+      <!-- Render 冷启动友好唤醒呼吸胶囊（超过 3 秒未返回时柔和浮现） -->
+      <Transition name="fade">
+        <div
+          v-if="showColdStartHint && !starStore.loaded"
+          class="glass flex animate-pulse items-center gap-2 rounded-full border-amber-200/25 px-4 py-2 text-xs tracking-wider text-amber-100/90 shadow-lg"
+        >
+          <LoaderCircle class="h-3.5 w-3.5 animate-spin text-amber-200" />
+          <span>正在唤醒云端微光服务，首次启动约需 20–40 秒…</span>
+        </div>
+      </Transition>
+
+      <!-- 首次访问 5 秒极简轻引导（仅展示一次，点击或拖动立即淡出） -->
+      <Transition name="fade">
+        <div
+          v-if="showOnboardHint && starStore.loaded"
+          class="glass rounded-full border-white/10 px-4 py-1.5 text-center text-[11px] tracking-wider text-amber-50/85 shadow-sm sm:text-xs"
+        >
+          拖动旋转星系 · 点击星芒阅读故事 · 点下方点亮你的微光
+        </div>
+      </Transition>
+
       <button
         class="light-btn pointer-events-auto flex items-center gap-2 rounded-full px-7 py-3.5 font-serif text-[15px] tracking-[0.2em] text-slate-900 transition active:scale-95"
         @click="openCompose"

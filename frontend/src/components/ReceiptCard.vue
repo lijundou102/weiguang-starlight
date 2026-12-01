@@ -13,7 +13,7 @@ const emotion = computed(() => EMOTION_META[props.star?.emotion] ?? { label: '',
 
 async function share() {
   const s = props.star
-  const text = `我在「微光星空」点亮了一颗${emotion.value.label}的星：「${s.content}」\n星语：${s.aiReply}`
+  const text = `我在「微光星空」点亮了一颗微光（AI 感受到「${emotion.value.label}」）：「${s.content}」\n星语：${s.aiReply}`
   try {
     if (navigator.share) {
       await navigator.share({ title: '微光星空', text, url: location.origin })
@@ -41,7 +41,7 @@ async function share() {
       </div>
 
       <p class="text-[11px] tracking-[0.3em] text-slate-400">你的星星已升起</p>
-      <h3 class="mt-2 font-serif text-xl tracking-wider" :style="{ color: emotion.color }">一颗{{ emotion.label }}的星</h3>
+      <h3 class="mt-2 font-serif text-lg tracking-wider" :style="{ color: emotion.color }">AI 感受到「{{ emotion.label }}」</h3>
       <p v-if="star.constellation" class="mt-2 flex items-center gap-1 text-xs text-slate-400">
         <Orbit class="h-3 w-3" /> 加入了「{{ star.constellation.name }}」
       </p>

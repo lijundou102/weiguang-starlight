@@ -115,5 +115,9 @@ function onKeydown(e) {
         {{ loading ? '星星正在诞生…' : '点亮它' }}
       </button>
     </div>
+
+    <p class="mt-3 text-center text-[11px] tracking-wide text-slate-500/75">
+      公开发布后将汇入星系展示，请勿填写个人隐私信息
+    </p>
   </BaseModal>
 </template>

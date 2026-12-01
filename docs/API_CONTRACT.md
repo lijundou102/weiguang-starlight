@@ -31,6 +31,7 @@
 | 40300 | 403 | 无权限 |
 | 40400 | 404 | 资源不存在 |
 | 40900 | 409 | 资源冲突（用户名已存在、重复点亮、重复微行动打卡） |
+| 42900 | 429 | 请求过于频繁（触发 IP 滑动窗口限流：`操作太频繁啦，请稍作片刻再试`） |
 | 50000 | 500 | 服务器内部错误 |
 | 50200 | 502 | 大模型服务调用失败 |
 
@@ -125,10 +126,10 @@
 
 #### POST /api/auth/guest
 
-免注册昵称快速体验。
+免注册昵称快速体验（限流：每 IP 每 10 分钟最多 10 次）。
 请求：`{ nickname: string }`（2-16 字）
 成功（HTTP 201）：`data = { token: string, user: User }`（`isGuest: true, role: "USER"`）
-错误：40000 昵称不合法
+错误：40000 昵称不合法；42900 操作过于频繁
 
 #### POST /api/auth/register
 
@@ -168,13 +169,14 @@
 
 #### POST /api/stars 🔒
 
-请求：`{ content: string }`（去除首尾空格后 1-500 字）
+请求：`{ content: string }`（去除首尾空格后 1-500 字；限流：每 IP 每分钟最多 5 次）
 
 服务端流程：
-1. 第一层安全防线：本地毫秒级高危词检测；
-2. 第二层安全防线：大模型结构化分析（8 秒超时 + markdown JSON 容错解析；未配置 `LLM_API_KEY` 或异常时无缝降级本地高质量 fallback）；
-3. 若判定 `CRISIS`：以 `status="FLAGGED"` 入库留痕，不进公共星空、不发 SSE，返回 `code: 0, data: CrisisBlockedResponse`（HTTP 200）；
-4. 若通过：入库 `APPROVED` → 自动归入已有星座或满 5 颗同主题星触发 AI 成座（SSE 广播 `constellation:new`）→ SSE 广播 `star:new`，返回 `code: 0, data: Star`（HTTP 201）。
+1. 第一层安全防线：本地毫秒级高危词检测（命中时 `aiFallback: false`）；
+2. 第二层安全防线：大模型结构化分析（8 秒超时 + markdown JSON 容错解析；未配置 `LLM_API_KEY`、超时或异常时无缝降级本地高质量 fallback，并显式标记 `aiFallback: true`）；
+3. 若判定 `CRISIS`：以 `status="FLAGGED"` 入库留痕，不进公共星空、不发 SSE，返回 `code: 0, data: CrisisBlockedResponse & { aiFallback: boolean }`（HTTP 200）；
+4. 若通过：入库 `APPROVED` → 自动归入已有星座或满 5 颗同主题星触发 AI 成座（SSE 广播 `constellation:new`）→ SSE 广播 `star:new`，返回 `code: 0, data: Star & { aiFallback: boolean }`（HTTP 201）。
+错误：40000 参数不合法；40100 未登录；42900 操作过于频繁
 
 #### DELETE /api/stars/:id 🔒
 
@@ -196,10 +198,11 @@
 
 #### POST /api/stars/:id/comments 🔒
 
-在星星下发表「星语回响」实时留言（2-120 字），经双层安全审核（本地高危/辱骂词 + AI 5 秒超时友善度判定）：
-- 通过（HTTP 201）：入库 `APPROVED` 并通过 SSE 广播 `star:comment`，返回 `data = { comment, commentCount }`；
-- 命中不友善/攻击内容（HTTP 200）：入库 `FLAGGED`，不广播 SSE，返回 `data = { blocked: true, riskLevel: "UNFRIENDLY", message }`；
-- 命中高危自伤内容（HTTP 200）：入库 `FLAGGED`，不广播 SSE，返回 `CrisisBlockedResponse`（`blocked: true, riskLevel: "CRISIS", careMessage, hotlines`）。
+在星星下发表「星语回响」实时留言（2-120 字；限流：每 IP 每分钟最多 12 次），经双层安全审核（本地高危/辱骂词 + AI 5 秒超时友善度判定，降级时返回 `aiFallback: true`）：
+- 通过（HTTP 201）：入库 `APPROVED` 并通过 SSE 广播 `star:comment`，返回 `data = { comment, commentCount, aiFallback: boolean }`；
+- 命中不友善/攻击内容（HTTP 200）：入库 `FLAGGED`，不广播 SSE，返回 `data = { blocked: true, riskLevel: "UNFRIENDLY", message, aiFallback: boolean }`；
+- 命中高危自伤内容（HTTP 200）：入库 `FLAGGED`，不广播 SSE，返回 `CrisisBlockedResponse & { aiFallback: boolean }`（`blocked: true, riskLevel: "CRISIS", careMessage, hotlines, aiFallback`）。
+错误：40000 长度不合法；40400 星星不存在；42900 操作过于频繁
 
 #### DELETE /api/stars/:id/comments/:commentId 🔒
 
@@ -283,9 +286,10 @@
 
 #### POST /api/profile/monthly-review 🔒
 
-请求：`{ month?: string }`（可选 `YYYY-MM`）
+请求：`{ month?: string }`（可选 `YYYY-MM`；限流：每 IP 每 5 分钟最多 5 次）
 基于用户近期星星调用 AI 生成月度回顾（8 秒超时 + 本地高质量 fallback）。
 成功：`data = { month, label, starCount, keywords: string[], summary: string, generatedAt }`
+错误：40100 未登录；42900 操作过于频繁
 
 ### 5.7 管理后台（Admin）
 
@@ -335,3 +339,4 @@
 | 2026-11-24 | 阶段 3：双层安全兜底与 CRISIS 守护响应、AI 星座聚类与 `GET /api/constellations`、`constellation:new`、每日微行动接口 |
 | 2026-11-25 | 阶段 4：新增个人星图（`/api/profile/*`）与管理后台（`/api/admin/*`）接口 |
 | 2026-11-25 | 阶段 5：新增免注册访客登录（`/api/auth/guest`）、实时评论区（`star:comment` / `star:comment:remove`）、实时在线人数（`presence:count`）与留言审核接口 |
+| 2026-12-01 | 终版封板：新增核心写入与 AI 接口 IP 滑动窗口限流（`42900`，支持 `DISABLE_RATE_LIMIT=true` 测试开关）、点亮交互原子事务保证、以及发星/留言响应透出 `aiFallback: boolean` 降级标识 |

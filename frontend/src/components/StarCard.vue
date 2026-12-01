@@ -167,7 +167,7 @@ async function confirmDelete() {
       <div class="flex shrink-0 items-center gap-2">
         <span class="chip" :style="{ borderColor: hexAlpha(emotion.color, 0.35), color: emotion.color }">
           <span class="h-2 w-2 rounded-full" :style="{ background: emotion.color, boxShadow: `0 0 8px ${emotion.color}` }" />
-          {{ emotion.label }}
+          AI 感受到「{{ emotion.label }}」
         </span>
         <span v-if="star.constellation" class="chip">
           <Orbit class="h-3 w-3" /> {{ star.constellation.name }}
@@ -291,25 +291,30 @@ async function confirmDelete() {
         </div>
       </div>
 
-      <!-- 底部固定留言输入框 -->
-      <form class="mt-3 flex shrink-0 items-center gap-2 border-t border-white/10 pt-3" @submit.prevent="submitComment">
-        <input
-          v-model="commentText"
-          maxlength="120"
-          class="field !rounded-full !px-3.5 !py-2 !text-xs"
-          :placeholder="auth.isLoggedIn ? '写一句星语回响（2-120 字）…' : '点击输入昵称，快速写下星语回响…'"
-          @focus="onCommentFocus"
-        />
-        <button
-          type="submit"
-          class="btn-primary shrink-0 !px-3.5 !py-2 !text-xs"
-          :disabled="commentSending || (auth.isLoggedIn && commentText.trim().length < 2)"
-          aria-label="发送留言"
-        >
-          <LoaderCircle v-if="commentSending" class="h-3.5 w-3.5 animate-spin" />
-          <Send v-else class="h-3.5 w-3.5" />
-        </button>
-      </form>
+      <!-- 底部固定留言输入框与公开隐私提示 -->
+      <div class="mt-3 shrink-0 border-t border-white/10 pt-3">
+        <form class="flex items-center gap-2" @submit.prevent="submitComment">
+          <input
+            v-model="commentText"
+            maxlength="120"
+            class="field !rounded-full !px-3.5 !py-2 !text-xs"
+            :placeholder="auth.isLoggedIn ? '写一句星语回响（2-120 字）…' : '点击输入昵称，快速写下星语回响…'"
+            @focus="onCommentFocus"
+          />
+          <button
+            type="submit"
+            class="btn-primary shrink-0 !px-3.5 !py-2 !text-xs"
+            :disabled="commentSending || (auth.isLoggedIn && commentText.trim().length < 2)"
+            aria-label="发送留言"
+          >
+            <LoaderCircle v-if="commentSending" class="h-3.5 w-3.5 animate-spin" />
+            <Send v-else class="h-3.5 w-3.5" />
+          </button>
+        </form>
+        <p class="mt-2 text-center text-[11px] tracking-wide text-slate-500/75">
+          公开发布后将汇入星系展示，请勿填写个人隐私信息
+        </p>
+      </div>
     </aside>
   </Transition>
 </template>

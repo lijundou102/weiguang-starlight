@@ -8,7 +8,9 @@
  * 用法：先启动后端并 seed，再运行 npm run test:api -w backend
  */
 import 'dotenv/config'
+import http from 'node:http'
 import { PrismaClient } from '@prisma/client'
+import app from '../src/app.js'
 
 const BASE = process.env.API_BASE || 'http://localhost:3001/api'
 const prisma = new PrismaClient()
@@ -370,6 +372,83 @@ async function main() {
 
   const presenceSeen = sse.events.some((e) => e.event === 'presence:count' && typeof e.data?.onlineCount === 'number')
   check('SSE 广播 presence:count 实时在线人数', presenceSeen)
+
+  console.log('\n[10. aiFallback flag, atomic encourage & 429 rate limiting]')
+  check(
+    '发星响应显式透出 aiFallback 布尔标识',
+    typeof star?.aiFallback === 'boolean',
+    JSON.stringify({ aiFallback: star?.aiFallback }),
+  )
+
+  const fbCommentRes = await api('POST', `/stars/${targetStar.id}/comments`, {
+    token: guestToken,
+    body: { content: `测试显式降级标识_${Date.now()}` },
+  })
+  check(
+    '留言响应显式透出 aiFallback 布尔标识',
+    fbCommentRes.json.code === 0 && typeof fbCommentRes.json.data?.aiFallback === 'boolean',
+    JSON.stringify(fbCommentRes.json),
+  )
+  if (fbCommentRes.json.data?.comment?.id) {
+    await api('DELETE', `/stars/${targetStar.id}/comments/${fbCommentRes.json.data.comment.id}`, { token: guestToken })
+  }
+
+  // 验证并发点亮原子性：同一访客并发发起 3 次点亮，仅成功 1 次且 lightCount 严格只 +1
+  const beforeDetail = await api('GET', `/stars/${targetStar.id}`)
+  const baseLightCount = beforeDetail.json.data.lightCount
+  const concurrentGuest = await api('POST', '/auth/guest', { body: { nickname: '并发点亮测试者' } })
+  const cgToken = concurrentGuest.json.data?.token
+  const concurrentResults = await Promise.all([
+    api('POST', `/stars/${targetStar.id}/encourage`, { token: cgToken, body: { presetId } }),
+    api('POST', `/stars/${targetStar.id}/encourage`, { token: cgToken, body: { presetId } }),
+    api('POST', `/stars/${targetStar.id}/encourage`, { token: cgToken, body: { presetId } }),
+  ])
+  const okCount = concurrentResults.filter((x) => x.json.code === 0).length
+  const conflictCount = concurrentResults.filter((x) => x.status === 409 && x.json.code === 40900).length
+  const afterDetail = await api('GET', `/stars/${targetStar.id}`)
+  check(
+    '并发点亮原子事务：3 并发仅 1 成功 + 2 拦截(40900)，lightCount 精确 +1',
+    okCount === 1 && conflictCount === 2 && afterDetail.json.data.lightCount === baseLightCount + 1,
+    JSON.stringify({ okCount, conflictCount, baseLightCount, after: afterDetail.json.data.lightCount }),
+  )
+
+  // 独立启动开启限流的临时实例，精确验证 HTTP 429 与 code=42900（不受主服务 DISABLE_RATE_LIMIT=true 影响）
+  const prevDisable = process.env.DISABLE_RATE_LIMIT
+  process.env.DISABLE_RATE_LIMIT = 'false'
+  const rlServer = http.createServer(app)
+  await new Promise((resolve) => rlServer.listen(0, '127.0.0.1', resolve))
+  const rlPort = rlServer.address().port
+  const rlBase = `http://127.0.0.1:${rlPort}/api`
+  try {
+    const rlResponses = []
+    // POST /api/profile/monthly-review 限流：每 IP 每 5 分钟最多 5 次，连发 6 次第 6 次必触发 429
+    for (let i = 0; i < 6; i++) {
+      const resp = await fetch(`${rlBase}/profile/monthly-review`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${cgToken}`,
+        },
+        body: JSON.stringify({ month: '2099-01' }),
+      })
+      rlResponses.push({ status: resp.status, retryAfter: resp.headers.get('retry-after'), json: await resp.json() })
+    }
+    const firstFiveOk = rlResponses.slice(0, 5).every((x) => x.status === 200 && x.json.code === 0)
+    const sixth = rlResponses[5]
+    check(
+      'IP 速率限制生效：超限返回 HTTP 429 与 { code: 42900, message: "操作太频繁啦，请稍作片刻再试" }',
+      firstFiveOk &&
+        sixth?.status === 429 &&
+        sixth?.json?.code === 42900 &&
+        sixth?.json?.message === '操作太频繁啦，请稍作片刻再试' &&
+        Boolean(sixth?.retryAfter),
+      JSON.stringify(sixth),
+    )
+  } finally {
+    await new Promise((resolve) => rlServer.close(resolve))
+    if (prevDisable === undefined) delete process.env.DISABLE_RATE_LIMIT
+    else process.env.DISABLE_RATE_LIMIT = prevDisable
+  }
 
   sse.close()
   await prisma.$disconnect()

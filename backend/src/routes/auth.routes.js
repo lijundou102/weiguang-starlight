@@ -3,6 +3,7 @@ import { Router } from 'express'
 import bcrypt from 'bcryptjs'
 import prisma from '../lib/prisma.js'
 import { requireAuth, signToken } from '../middleware/auth.js'
+import { guestAuthLimiter } from '../middlewares/rateLimit.js'
 import { AppError, ErrorCode, success } from '../utils/response.js'
 
 const router = Router()
@@ -18,8 +19,8 @@ const publicUser = (u) => ({
 })
 const bad = (msg) => new AppError(ErrorCode.BAD_REQUEST, msg, 400)
 
-// POST /api/auth/guest —— 免注册昵称快速体验
-router.post('/guest', async (req, res) => {
+// POST /api/auth/guest —— 免注册昵称快速体验（每 IP 10 分钟最多 10 次）
+router.post('/guest', guestAuthLimiter, async (req, res) => {
   const nickname = typeof req.body?.nickname === 'string' ? req.body.nickname.trim() : ''
   if (nickname.length < 2 || nickname.length > 16) {
     throw bad('昵称长度需为 2-16 个字')
