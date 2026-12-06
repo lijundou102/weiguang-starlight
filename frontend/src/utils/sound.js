@@ -6,6 +6,8 @@
 
 let ctx = null
 let master = null
+let analyser = null
+let freqBuf = null
 let bus = null // 星铃总线（带回声）
 let ambient = null
 let enabled = false
@@ -22,7 +24,17 @@ function ensureContext() {
 
     master = ctx.createGain()
     master.gain.value = 0.9
-    master.connect(ctx.destination)
+
+    // 接入轻量级原生频谱分析节点（fftSize=128，64 频段，低开销供 3D 声波星环使用）
+    analyser = ctx.createAnalyser()
+    analyser.fftSize = 128
+    analyser.smoothingTimeConstant = 0.82
+    analyser.minDecibels = -95
+    analyser.maxDecibels = -24
+    freqBuf = new Uint8Array(analyser.frequencyBinCount)
+
+    master.connect(analyser)
+    analyser.connect(ctx.destination)
 
     // 简易回声：delay → 低通 → 反馈
     bus = ctx.createGain()
@@ -148,6 +160,50 @@ function bell(freq, delay = 0, volume = 0.08, decay = 1.8) {
 
 export function isSoundEnabled() {
   return enabled
+}
+
+/** 获取实时整体音频能量 [0, 1]（静音或未启动时返回 0，绝不报错） */
+export function getAudioLevel() {
+  if (!enabled || !analyser || !freqBuf || !ctx || ctx.state !== 'running') return 0
+  try {
+    analyser.getByteFrequencyData(freqBuf)
+    // 聚焦人耳最敏感与星铃/和弦所在的有效频段（前 32 频段）
+    const activeBins = Math.min(32, freqBuf.length)
+    let sum = 0
+    for (let i = 0; i < activeBins; i++) sum += freqBuf[i]
+    return Math.min(1, sum / (activeBins * 255))
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * 获取实时频谱分桶数组（长度 count，元素范围 [0, 1]）
+ * - 采用对称折叠采样，保证闭合 3D 星环首尾平滑无接缝
+ * - 静音或未启动时返回全 0 数组，绝不报错
+ */
+export function getFrequencyBins(count = 48) {
+  const n = Math.max(1, Math.floor(count))
+  const out = new Array(n).fill(0)
+  if (!enabled || !analyser || !freqBuf || !ctx || ctx.state !== 'running') return out
+  try {
+    analyser.getByteFrequencyData(freqBuf)
+    const usable = Math.min(28, freqBuf.length)
+    for (let i = 0; i < n; i++) {
+      // 0 -> 1 -> 0 对称映射，使闭合圆环 0° 与 360° 完全连续
+      const u = i / n
+      const sym = u <= 0.5 ? u * 2 : (1 - u) * 2
+      const fIdx = sym * (usable - 1)
+      const i0 = Math.floor(fIdx)
+      const i1 = Math.min(usable - 1, i0 + 1)
+      const frac = fIdx - i0
+      const v = (freqBuf[i0] * (1 - frac) + freqBuf[i1] * frac) / 255
+      out[i] = Math.min(1, Math.max(0, v))
+    }
+    return out
+  } catch {
+    return out
+  }
 }
 
 export function setSoundEnabled(on) {

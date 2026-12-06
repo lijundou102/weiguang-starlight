@@ -17,6 +17,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
 import { EMOTION_META } from '@/utils/format'
+import { getAudioLevel, getFrequencyBins, isSoundEnabled, playChime } from '@/utils/sound'
 
 const props = defineProps({
   stars: { type: Array, default: () => [] },
@@ -25,7 +26,7 @@ const props = defineProps({
   showConstellations: { type: Boolean, default: false },
   activeConstellationId: { type: Number, default: null },
 })
-const emit = defineEmits(['select', 'blank', 'select-constellation'])
+const emit = defineEmits(['select', 'blank', 'select-constellation', 'tour-change'])
 
 const container = ref(null)
 const tip = ref(null)
@@ -50,13 +51,23 @@ const MORPH_DURATION_SEC = 1.6
 const HOME_POS = new THREE.Vector3(0, 62, 134)
 const INTRO_POS = new THREE.Vector3(0, 170, 224)
 const MAP_CAM_POS = new THREE.Vector3(0, 0, IS_MOBILE ? 245 : 192)
+const BASE_FOV = 54
 const FOCUS_OFFSET = 32
 const FRESH_MS = 60_000
+const AUDIO_RING_SEGS = 64
+const AUDIO_RING_RADIUS = 26
+const WARP_LINE_COUNT = IS_MOBILE ? 36 : 64
+const TOUR_MAX_STARS = 8
+const TOUR_HOVER_MS = 4500
 
 let renderer, composer, bloomPass, scene, camera, controls, raycaster, resizeObserver
 let galaxyTilt, galaxyGroup, nebulaGroup, stardustPoints, stardustMat, quietStarsPoints
 let orbitGroup, bgOrbitsMesh, bgOrbitsMaterial
 let constellationGroup, pulseGroup, starGroup, fxGroup, meteorGroup, reticle
+let audioRingLine, audioRingDots, audioRingAlpha = 0
+const audioRingSmooth = new Float32Array(AUDIO_RING_SEGS)
+let warpGroup, warpLines, warpSeeds = []
+let warpIntensity = 0
 let activeResonanceArc = null
 let frameId = 0
 let lastTime = 0
@@ -90,7 +101,27 @@ const tmpArcMid = new THREE.Vector3()
 const tmpArcCtrl = new THREE.Vector3()
 const tmpArcPt = new THREE.Vector3()
 const tmpArcTan = new THREE.Vector3()
+const tmpTourStart = new THREE.Vector3()
+const tmpTourCtrl = new THREE.Vector3()
+const tmpTourEnd = new THREE.Vector3()
+const tmpTourLook = new THREE.Vector3()
 const tmpLocal = new THREE.Vector3()
+
+const tourState = {
+  active: false,
+  phase: 'idle', // idle | waiting_galaxy | flying | hovering
+  routeIds: [],
+  index: 0,
+  elapsed: 0,
+  duration: 2800,
+  startCamPos: new THREE.Vector3(),
+  startLookAt: new THREE.Vector3(),
+  ctrlOffset: new THREE.Vector3(),
+  vantageDir: new THREE.Vector3(0, 0.3, 1),
+  vantageDist: 25,
+  hoverOrbitSign: 1,
+  currentStarId: null,
+}
 const tmpGalaxyWorld = new THREE.Vector3()
 const tmpBgColor = new THREE.Color()
 
@@ -882,6 +913,168 @@ function createBackgroundOrbitRings() {
   galaxyGroup.add(bgOrbitsMesh)
 }
 
+// ---------------- 2.5 银心 3D 音频律动星环（随 Web Audio 频谱轻柔起伏） ----------------
+function createAudioReactiveRing() {
+  const positions = new Float32Array(AUDIO_RING_SEGS * 3)
+  const colors = new Float32Array(AUDIO_RING_SEGS * 3)
+  const cGold = new THREE.Color('#ebd7a7')
+  const cBlue = new THREE.Color('#a4c8ff')
+  const cTmp = new THREE.Color()
+
+  for (let i = 0; i < AUDIO_RING_SEGS; i++) {
+    const theta = (i / AUDIO_RING_SEGS) * Math.PI * 2
+    positions[i * 3] = Math.cos(theta) * AUDIO_RING_RADIUS
+    positions[i * 3 + 1] = 0
+    positions[i * 3 + 2] = Math.sin(theta) * AUDIO_RING_RADIUS
+
+    const blend = 0.5 + 0.5 * Math.sin(theta * 2)
+    cTmp.copy(cGold).lerp(cBlue, blend * 0.65)
+    colors[i * 3] = cTmp.r
+    colors[i * 3 + 1] = cTmp.g
+    colors[i * 3 + 2] = cTmp.b
+  }
+
+  const lineGeo = new THREE.BufferGeometry()
+  lineGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+  lineGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+
+  const lineMat = new THREE.LineBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    opacity: 0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  })
+  audioRingLine = new THREE.LineLoop(lineGeo, lineMat)
+  audioRingLine.visible = false
+  audioRingLine.frustumCulled = false
+
+  const dotGeo = new THREE.BufferGeometry()
+  dotGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3))
+  dotGeo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(colors), 3))
+  const dotMat = new THREE.PointsMaterial({
+    size: IS_MOBILE ? 1.55 : 1.3,
+    map: diamondDustTexture(),
+    vertexColors: true,
+    transparent: true,
+    opacity: 0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  })
+  audioRingDots = new THREE.Points(dotGeo, dotMat)
+  audioRingDots.visible = false
+  audioRingDots.frustumCulled = false
+
+  galaxyGroup.add(audioRingLine, audioRingDots)
+}
+
+function updateAudioReactiveRing(dt, t) {
+  if (!audioRingLine || !audioRingDots) return
+  const mapFade = 1 - smoothstep(0.05, 0.36, mapMorph)
+  const shouldShow = isSoundEnabled() && !props.showConstellations && mapFade > 0.01
+  const targetAlpha = shouldShow ? mapFade : 0
+  audioRingAlpha += (targetAlpha - audioRingAlpha) * Math.min(1, dt * 3.8)
+
+  const visible = audioRingAlpha > 0.006
+  audioRingLine.visible = visible
+  audioRingDots.visible = visible
+  if (!visible) return
+
+  const bins = getFrequencyBins(AUDIO_RING_SEGS)
+  const level = getAudioLevel()
+  const linePos = audioRingLine.geometry.attributes.position
+  const dotPos = audioRingDots.geometry.attributes.position
+
+  for (let i = 0; i < AUDIO_RING_SEGS; i++) {
+    audioRingSmooth[i] += (bins[i] - audioRingSmooth[i]) * Math.min(1, dt * 11)
+    const energy = audioRingSmooth[i]
+    const theta = (i / AUDIO_RING_SEGS) * Math.PI * 2
+    const harmonic = Math.sin(theta * 3 - t * 1.15) * (0.42 + level * 0.95)
+    const r = AUDIO_RING_RADIUS + energy * 4.6 + harmonic
+    const y = Math.cos(theta * 2 + t * 0.85) * (0.28 + energy * 0.85)
+    const x = Math.cos(theta) * r
+    const z = Math.sin(theta) * r
+    linePos.setXYZ(i, x, y, z)
+    dotPos.setXYZ(i, x, y, z)
+  }
+  linePos.needsUpdate = true
+  dotPos.needsUpdate = true
+
+  // 克制透明度在 0.25~0.55，轻盈衬托银心绝不抢主星风头
+  const baseOp = 0.27 + Math.min(0.26, level * 0.34)
+  audioRingLine.material.opacity = baseOp * audioRingAlpha
+  audioRingDots.material.opacity = (baseOp * 0.78) * audioRingAlpha
+}
+
+// ---------------- 2.6 星海巡航微光速度线粒子（镜头外围拉丝跃迁感） ----------------
+function createWarpLines() {
+  warpGroup = new THREE.Group()
+  warpGroup.visible = false
+  warpSeeds = []
+
+  const positions = new Float32Array(WARP_LINE_COUNT * 6)
+  const colors = new Float32Array(WARP_LINE_COUNT * 6)
+  const cGold = new THREE.Color('#f7e7c0')
+  const cBlue = new THREE.Color('#c5ddff')
+  const c = new THREE.Color()
+
+  for (let i = 0; i < WARP_LINE_COUNT; i++) {
+    const angle = (i / WARP_LINE_COUNT) * Math.PI * 2 + (Math.random() - 0.5) * 0.18
+    const radius = 8.5 + Math.random() * 14
+    const z = -10 - Math.random() * 72
+    const speed = 34 + Math.random() * 28
+    const len = 3.2 + Math.random() * 5.2
+    warpSeeds.push({ x: Math.cos(angle) * radius, y: Math.sin(angle) * radius * 0.65, z, speed, len })
+
+    c.copy(i % 3 === 0 ? cGold : cBlue)
+    // 尾部更淡、头部微亮
+    colors[i * 6] = c.r * 0.15
+    colors[i * 6 + 1] = c.g * 0.15
+    colors[i * 6 + 2] = c.b * 0.15
+    colors[i * 6 + 3] = c.r
+    colors[i * 6 + 4] = c.g
+    colors[i * 6 + 5] = c.b
+  }
+
+  const geo = new THREE.BufferGeometry()
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+
+  warpLines = new THREE.LineSegments(
+    geo,
+    new THREE.LineBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    }),
+  )
+  warpLines.frustumCulled = false
+  warpGroup.add(warpLines)
+  camera.add(warpGroup)
+}
+
+function updateWarpLines(dt, targetIntensity) {
+  if (!warpGroup || !warpLines) return
+  warpIntensity += (targetIntensity - warpIntensity) * Math.min(1, dt * 5.5)
+  const visible = warpIntensity > 0.008
+  warpGroup.visible = visible
+  if (!visible) return
+
+  const posAttr = warpLines.geometry.attributes.position
+  for (let i = 0; i < WARP_LINE_COUNT; i++) {
+    const s = warpSeeds[i]
+    s.z += s.speed * (0.55 + warpIntensity * 1.15) * dt
+    if (s.z > -4) s.z = -78 - Math.random() * 14
+    const tailLen = s.len * (0.45 + warpIntensity * 1.35)
+    posAttr.setXYZ(i * 2, s.x, s.y, s.z - tailLen)
+    posAttr.setXYZ(i * 2 + 1, s.x, s.y, s.z)
+  }
+  posAttr.needsUpdate = true
+  warpLines.material.opacity = Math.min(0.42, warpIntensity * 0.42)
+}
+
 // ---------------- 3. 《STAR MAP》美学拓扑排版（防拥挤、不交叉经典星座模板） ----------------
 function computeStarMapLayout() {
   const constList = props.constellations.filter((c) => c.stars && c.stars.length >= 2)
@@ -1626,6 +1819,7 @@ function flyToDynamic(getTarget, getCamPos, duration = 1200, onDone, easing = ea
 }
 
 function focusStar(id) {
+  if (tourState.active) stopTour({ silent: false })
   const s = sprites.get(id)
   if (!s || !controls) return false
 
@@ -1715,13 +1909,233 @@ function resetView() {
   )
 }
 
-defineExpose({ focusStar, focusConstellation, resetView, showResonanceArc, clearResonanceArc })
+// ---------------- 7.5 星海飞船第一视角巡航（Cinematic Fly-Through） ----------------
+function pickTourRoute() {
+  const candidates = props.stars
+    .filter((s) => {
+      const sp = sprites.get(s.id)
+      return sp && !sp.userData.removing
+    })
+    .map((s) => ({
+      star: s,
+      score:
+        (s.lightCount || 0) * 4 +
+        (s.commentCount || 0) * 3 +
+        Math.min(36, (s.content?.length || 0) * 0.45) +
+        (s.aiReply ? 10 : 0),
+    }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, TOUR_MAX_STARS)
+
+  // 按轨道倾角/方位轻微交错排序，保证连续穿行拥有舒展的空间跨越感
+  return candidates.map((c) => c.star.id)
+}
+
+function getTourTargetStar(id) {
+  return props.stars.find((s) => s.id === id) ?? null
+}
+
+function beginTourFlightTo(starId) {
+  const sp = sprites.get(starId)
+  if (!sp || !camera || !controls) return false
+
+  tourState.phase = 'flying'
+  tourState.elapsed = 0
+  tourState.currentStarId = null
+  tourState.startCamPos.copy(camera.position)
+  tourState.startLookAt.copy(controls.target)
+
+  // 为每颗目标星挑选一个柔和的近景特写机位（距离 22~28，略微偏高俯看星系背景）
+  const seed = hash01(starId * 19.37 + tourState.index * 3.1)
+  tourState.vantageDist = 22 + seed * 6
+  tourState.hoverOrbitSign = tourState.index % 2 === 0 ? 1 : -1
+
+  tmpV.copy(sp.position)
+  if (tmpV.lengthSq() < 1e-4) tmpV.set(0, 0.3, 1)
+  else tmpV.normalize()
+  // 融合径向外侧与轻微侧上方偏移，避免背光或直穿银心
+  const sideAngle = (seed - 0.5) * 0.9
+  const cosA = Math.cos(sideAngle)
+  const sinA = Math.sin(sideAngle)
+  tourState.vantageDir
+    .set(tmpV.x * cosA - tmpV.z * sinA, Math.max(0.18, tmpV.y * 0.4 + 0.34), tmpV.x * sinA + tmpV.z * cosA)
+    .normalize()
+
+  tmpTourEnd.copy(sp.position).addScaledVector(tourState.vantageDir, tourState.vantageDist)
+  const flightDist = tourState.startCamPos.distanceTo(tmpTourEnd)
+  tourState.duration = THREE.MathUtils.clamp(2100 + flightDist * 9, 2300, 3400)
+
+  // 生成优美的 3D 弧线偏移，模拟飞船侧身掠过星云
+  const sideVec = new THREE.Vector3().subVectors(tmpTourEnd, tourState.startCamPos).cross(new THREE.Vector3(0, 1, 0))
+  if (sideVec.lengthSq() < 1e-4) sideVec.set(1, 0, 0)
+  else sideVec.normalize()
+  const archSide = (tourState.index % 2 === 0 ? 1 : -1) * Math.min(34, flightDist * 0.24)
+  const archUp = Math.min(26, 10 + flightDist * 0.14)
+  tourState.ctrlOffset.copy(sideVec).multiplyScalar(archSide).add(new THREE.Vector3(0, archUp, 0))
+  return true
+}
+
+function startTour() {
+  if (!controls || !camera) return false
+  const route = pickTourRoute()
+  if (!route.length) return false
+
+  cancelCameraTween()
+  clearTimeout(resumeTimer)
+  controls.autoRotate = false
+  controls.enabled = true
+
+  tourState.active = true
+  tourState.routeIds = route
+  tourState.index = 0
+  tourState.elapsed = 0
+  tourState.currentStarId = null
+
+  emit('tour-change', { active: true, currentStar: null })
+
+  if (props.showConstellations || mapMorph > 0.16) {
+    tourState.phase = 'waiting_galaxy'
+  } else {
+    beginTourFlightTo(tourState.routeIds[0])
+  }
+  return true
+}
+
+function stopTour({ silent = false } = {}) {
+  if (!tourState.active) return false
+  tourState.active = false
+  tourState.phase = 'idle'
+  tourState.currentStarId = null
+  if (controls) {
+    controls.enabled = true
+  }
+  if (!silent) {
+    emit('tour-change', { active: false, currentStar: null })
+  }
+  onControlEnd()
+  return true
+}
+
+function updateTour(dt) {
+  let targetWarp = 0
+  let targetFov = BASE_FOV
+
+  if (tourState.active) {
+    if (tourState.phase === 'waiting_galaxy') {
+      if (!props.showConstellations && mapMorph < 0.16) {
+        const nextId = tourState.routeIds[tourState.index]
+        if (!beginTourFlightTo(nextId)) stopTour()
+      }
+    } else if (tourState.phase === 'flying') {
+      const targetId = tourState.routeIds[tourState.index]
+      const sp = sprites.get(targetId)
+      if (!sp) {
+        const refreshed = pickTourRoute()
+        if (!refreshed.length) {
+          stopTour()
+        } else {
+          tourState.routeIds = refreshed
+          tourState.index = 0
+          beginTourFlightTo(refreshed[0])
+        }
+      } else {
+        tourState.elapsed += dt * 1000
+        const p = Math.min(1, tourState.elapsed / tourState.duration)
+        const e = easeInOutCubic(p)
+
+        tmpTourEnd.copy(sp.position).addScaledVector(tourState.vantageDir, tourState.vantageDist)
+        tmpTourStart.copy(tourState.startCamPos)
+        tmpTourCtrl.addVectors(tmpTourStart, tmpTourEnd).multiplyScalar(0.5).add(tourState.ctrlOffset)
+
+        // 二次贝塞尔曲线轨迹：P(e) = (1-e)^2 P0 + 2(1-e)e P1 + e^2 P2
+        const inv = 1 - e
+        camera.position
+          .copy(tmpTourStart)
+          .multiplyScalar(inv * inv)
+          .addScaledVector(tmpTourCtrl, 2 * inv * e)
+          .addScaledVector(tmpTourEnd, e * e)
+
+        tmpTourLook.lerpVectors(tourState.startLookAt, sp.position, easeInOutSine(p))
+        controls.target.copy(tmpTourLook)
+        camera.lookAt(controls.target)
+
+        // 穿梭期间平滑拉宽 FOV 并淡入微光速度线
+        const warpBell = Math.sin(p * Math.PI)
+        targetFov = BASE_FOV + warpBell * 13.5
+        targetWarp = warpBell
+
+        if (p >= 1) {
+          tourState.phase = 'hovering'
+          tourState.elapsed = 0
+          tourState.currentStarId = targetId
+          const starObj = getTourTargetStar(targetId)
+          if (starObj) {
+            playChime('select')
+            emit('tour-change', { active: true, currentStar: starObj })
+          }
+        }
+      }
+    } else if (tourState.phase === 'hovering') {
+      const targetId = tourState.routeIds[tourState.index]
+      const sp = sprites.get(targetId)
+      if (!sp) {
+        tourState.elapsed = TOUR_HOVER_MS
+      } else {
+        tourState.elapsed += dt * 1000
+        const p = Math.min(1, tourState.elapsed / TOUR_HOVER_MS)
+        // 近景特写悬停期间：极慢电影感环绕推镜，同时跟踪目标星实时公转
+        const panAngle = (p - 0.5) * 0.24 * tourState.hoverOrbitSign
+        const cosP = Math.cos(panAngle)
+        const sinP = Math.sin(panAngle)
+        const dx = tourState.vantageDir.x * cosP - tourState.vantageDir.z * sinP
+        const dz = tourState.vantageDir.x * sinP + tourState.vantageDir.z * cosP
+        const distBreath = tourState.vantageDist * (1 - 0.05 * Math.sin(p * Math.PI))
+        tmpTourEnd.set(
+          sp.position.x + dx * distBreath,
+          sp.position.y + tourState.vantageDir.y * distBreath,
+          sp.position.z + dz * distBreath,
+        )
+        camera.position.lerp(tmpTourEnd, Math.min(1, dt * 4.5))
+        controls.target.lerp(sp.position, Math.min(1, dt * 6))
+        camera.lookAt(controls.target)
+      }
+
+      if (tourState.elapsed >= TOUR_HOVER_MS) {
+        emit('tour-change', { active: true, currentStar: null })
+        // 刷新候选列表以兼容巡航期间新增/删除的星星
+        const latestRoute = pickTourRoute()
+        if (!latestRoute.length) {
+          stopTour()
+        } else {
+          tourState.routeIds = latestRoute
+          const curIdx = latestRoute.indexOf(targetId)
+          tourState.index = curIdx >= 0 ? (curIdx + 1) % latestRoute.length : (tourState.index + 1) % latestRoute.length
+          beginTourFlightTo(tourState.routeIds[tourState.index])
+        }
+      }
+    }
+  }
+
+  // 平滑更新相机 FOV（穿梭拉宽、悬停/退出自动平滑回正）
+  if (camera && Math.abs(camera.fov - targetFov) > 0.02) {
+    camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 6)
+    camera.updateProjectionMatrix()
+  } else if (camera && camera.fov !== targetFov) {
+    camera.fov = targetFov
+    camera.updateProjectionMatrix()
+  }
+
+  updateWarpLines(dt, targetWarp)
+}
+
+defineExpose({ focusStar, focusConstellation, resetView, showResonanceArc, clearResonanceArc, startTour, stopTour })
 
 // 监听星图模式切换：按三拍节奏触发相机丝滑移向正交感星图平面 / 返回星系俯瞰视角
 watch(
   () => props.showConstellations,
   (isMap) => {
     if (!controls) return
+    if (isMap && tourState.active) stopTour()
     clearTimeout(morphCamTimer)
     if (isMap) {
       // 阶段 A（0~0.28，约 420ms）先在星系中亮起香槟金连线，随后阶段 B 相机平滑正对星图平面
@@ -1806,6 +2220,7 @@ function onPointerLeave() {
 
 function onPointerDown(e) {
   interruptIntro()
+  if (tourState.active) stopTour()
   down.x = e.clientX
   down.y = e.clientY
   down.t = performance.now()
@@ -1813,6 +2228,7 @@ function onPointerDown(e) {
 
 function onWheel() {
   interruptIntro()
+  if (tourState.active) stopTour()
 }
 
 function onPointerUp(e) {
@@ -1830,6 +2246,7 @@ function onPointerUp(e) {
 
 function onControlStart() {
   interruptIntro()
+  if (tourState.active) stopTour()
   clearTimeout(resumeTimer)
   controls.autoRotate = false
 }
@@ -1837,7 +2254,9 @@ function onControlStart() {
 function onControlEnd() {
   clearTimeout(resumeTimer)
   resumeTimer = setTimeout(() => {
-    if (props.selectedId == null && !cameraTween && !props.showConstellations) controls.autoRotate = true
+    if (props.selectedId == null && !cameraTween && !props.showConstellations && !tourState.active) {
+      controls.autoRotate = true
+    }
   }, 3200)
 }
 
@@ -1929,8 +2348,8 @@ function animate(now) {
     bloomPass.threshold = THREE.MathUtils.lerp(0.68, 0.75, bgBlend)
   }
 
-  // 公转速度：聚焦或进入星图模式时平滑静止
-  const targetScale = props.selectedId != null ? 0.14 : 1.0
+  // 公转速度：聚焦、巡航悬停或进入星图模式时平滑减速
+  const targetScale = props.selectedId != null || tourState.phase === 'hovering' ? 0.14 : 1.0
   orbitTimeScale += (targetScale * spinMorphFactor - orbitTimeScale) * 0.1
 
   if (galaxyGroup) {
@@ -1977,7 +2396,7 @@ function animate(now) {
       s.position.lerpVectors(tmpGalaxyWorld, u.mapPos, posBlend)
     }
 
-    const active = hovered === s || props.selectedId === u.id ? 1 : 0
+    const active = hovered === s || props.selectedId === u.id || tourState.currentStarId === u.id ? 1 : 0
     u.focus += (active - u.focus) * 0.12
 
     const camDist = camera.position.distanceTo(s.position)
@@ -2041,9 +2460,16 @@ function animate(now) {
   updateHover(dt)
   updateMeteors(dt)
   updateResonanceArc(now, t)
+  updateAudioReactiveRing(dt, t)
+  updateTour(dt)
 
-  if (cameraTween) camera.lookAt(controls.target)
-  else controls.update(dt)
+  if (tourState.active) {
+    /* 巡航期间由 updateTour 接管相机姿态 */
+  } else if (cameraTween) {
+    camera.lookAt(controls.target)
+  } else {
+    controls.update(dt)
+  }
 
   // 投影更新星图铭牌 HTML 浮层
   updateMapLabels(labelAlpha)
@@ -2069,8 +2495,9 @@ onMounted(() => {
   scene.background = GALAXY_BG.clone()
   scene.fog = new THREE.FogExp2(GALAXY_BG.getHex(), FOG_DENSITY)
 
-  camera = new THREE.PerspectiveCamera(54, w / h, 0.5, 2200)
+  camera = new THREE.PerspectiveCamera(BASE_FOV, w / h, 0.5, 2200)
   camera.position.copy(props.showConstellations ? MAP_CAM_POS : INTRO_POS)
+  scene.add(camera)
 
   controls = new OrbitControls(camera, renderer.domElement)
   Object.assign(controls, {
@@ -2118,7 +2545,9 @@ onMounted(() => {
   createNebulaDisk()
   createSpiralStardust()
   createBackgroundOrbitRings()
+  createAudioReactiveRing()
   createQuietBackgroundStars()
+  createWarpLines()
 
   reticle = new THREE.Sprite(glowMaterial(reticleTexture(), { opacity: 0 }))
   reticle.visible = false
@@ -2160,6 +2589,7 @@ watch(() => props.stars, syncStars, { deep: true })
 watch(() => props.constellations, syncConstellations, { deep: true })
 
 onBeforeUnmount(() => {
+  stopTour({ silent: true })
   clearResonanceArc()
   cancelAnimationFrame(frameId)
   clearTimeout(resumeTimer)

@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import QRCode from 'qrcode'
 import {
   ArrowLeft,
+  Compass,
   Maximize2,
   MessageCircle,
   Minimize2,
@@ -35,6 +36,10 @@ const qrModalOpen = ref(false)
 const spotlightStar = ref(null)
 const newConstellationBanner = ref(null)
 const commentBubbles = ref([])
+const tourActive = ref(false)
+const tourDesired = ref(false)
+const tourStar = ref(null)
+let tourPausedBySpotlight = false
 
 const MAX_QUEUE_LENGTH = 15
 const MAX_COMMENT_BUBBLES = 2
@@ -51,6 +56,7 @@ const qrTargetUrl = computed(() => {
 })
 
 const spotlightEmotion = computed(() => EMOTION_META[spotlightStar.value?.emotion] ?? { label: '温暖', color: '#FFB86B' })
+const tourEmotion = computed(() => EMOTION_META[tourStar.value?.emotion] ?? { label: '温暖', color: '#ebd7a7' })
 
 async function renderQr() {
   try {
@@ -86,6 +92,10 @@ async function processQueue() {
   while (queue.length && mounted) {
     const star = queue.shift()
     const dwellMs = getDynamicDwellMs(queue.length)
+    if (tourActive.value) {
+      tourPausedBySpotlight = true
+      field.value?.stopTour()
+    }
     await nextTick()
     field.value?.focusStar(star.id)
     if (star.resonanceTargetId) {
@@ -100,12 +110,16 @@ async function processQueue() {
 
     if (!mounted) break
     spotlightStar.value = null
-    // 队列还有下一颗时留出 450ms 卡片淡出间隔，否则回到全景缓慢巡航
+    // 队列还有下一颗时留出 450ms 卡片淡出间隔，否则恢复巡航或回到全景缓慢巡航
     if (queue.length) {
       await new Promise((resolve) => {
         spotlightTimer = setTimeout(resolve, 450)
       })
+    } else if (tourDesired.value) {
+      tourPausedBySpotlight = false
+      field.value?.startTour()
     } else {
+      tourPausedBySpotlight = false
       field.value?.resetView()
     }
   }
@@ -149,12 +163,44 @@ watch(
   },
 )
 
+function onTourChange({ active, currentStar }) {
+  tourActive.value = Boolean(active)
+  tourStar.value = currentStar || null
+  if (!active && !tourPausedBySpotlight) {
+    tourDesired.value = false
+  }
+}
+
+async function toggleTour() {
+  if (tourDesired.value || tourActive.value) {
+    tourDesired.value = false
+    tourPausedBySpotlight = false
+    field.value?.stopTour()
+    if (!spotlightStar.value) field.value?.resetView()
+    return
+  }
+  if (!starStore.stars.length) return
+  tourDesired.value = true
+  tourPausedBySpotlight = false
+  if (starStore.showConstellations) {
+    starStore.showConstellations = false
+    starStore.setActiveConstellation(null)
+  }
+  await nextTick()
+  if (!spotlightStar.value) {
+    field.value?.startTour()
+  }
+}
+
 function onKeydown(e) {
   const tag = e.target?.tagName
   if (tag === 'INPUT' || tag === 'TEXTAREA') return
   if (e.key === 'q' || e.key === 'Q') {
     e.preventDefault()
     qrModalOpen.value = !qrModalOpen.value
+  } else if (e.key === 't' || e.key === 'T') {
+    e.preventDefault()
+    toggleTour()
   } else if (e.key === 'Escape' && qrModalOpen.value) {
     qrModalOpen.value = false
   }
@@ -236,6 +282,7 @@ onBeforeUnmount(() => {
       :constellations="starStore.constellations"
       :show-constellations="starStore.showConstellations"
       :active-constellation-id="starStore.activeConstellationId"
+      @tour-change="onTourChange"
     />
 
     <!-- 左上角悬停热区：鼠标移入时淡入极轻控制浮条 -->
@@ -248,6 +295,14 @@ onBeforeUnmount(() => {
           @click="router.push('/')"
         >
           <ArrowLeft class="h-3.5 w-3.5" /> 返回主页
+        </button>
+        <button
+          class="icon-btn h-8 w-8"
+          :class="tourActive && 'text-[#ebd7a7]'"
+          :title="tourActive ? '退出星海巡航（快捷键 T）' : '开启星海巡航（快捷键 T）'"
+          @click="toggleTour"
+        >
+          <Compass class="h-4 w-4" :class="tourActive && 'animate-spin'" :style="tourActive ? { animationDuration: '7s' } : undefined" />
         </button>
         <button
           class="icon-btn h-8 w-8"
@@ -381,6 +436,47 @@ onBeforeUnmount(() => {
           </span>
           <span class="tracking-widest text-amber-100/70">WEIGUANG STARLIGHT</span>
         </div>
+      </section>
+    </Transition>
+
+    <!-- 大屏星海巡航底部电影字幕条（仅在无 SSE 新星聚焦时展示，避开右下角二维码） -->
+    <Transition name="fade" mode="out-in">
+      <section
+        v-if="tourActive && tourStar && !spotlightStar"
+        :key="tourStar.id"
+        class="glass fixed bottom-10 left-1/2 z-30 w-[min(600px,calc(100vw-24rem))] -translate-x-1/2 rounded-3xl border-[#ebd7a7]/25 bg-slate-950/65 px-6 py-4 shadow-[0_0_64px_-20px_rgba(235,215,167,0.45)] max-lg:left-8 max-lg:w-[min(460px,calc(100vw-4rem))] max-lg:translate-x-0"
+      >
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span
+              class="chip !py-0.5 !text-[11px]"
+              :style="{ borderColor: hexAlpha(tourEmotion.color, 0.4), color: tourEmotion.color }"
+            >
+              <span
+                class="h-1.5 w-1.5 rounded-full"
+                :style="{ background: tourEmotion.color, boxShadow: `0 0 8px ${tourEmotion.color}` }"
+              />
+              AI 感受到「{{ tourEmotion.label }}」
+            </span>
+            <span class="flex items-center gap-1 text-xs text-slate-400">
+              <UserRound class="h-3 w-3 text-[#ebd7a7]/80" />
+              {{ tourStar.author?.nickname ?? '校园星友' }}
+            </span>
+          </div>
+          <button
+            class="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 text-[11px] text-slate-300 transition hover:bg-white/10 hover:text-white"
+            @click="toggleTour"
+          >
+            <X class="h-3 w-3" /> 退出巡航 (T)
+          </button>
+        </div>
+        <p class="mt-2.5 line-clamp-2 font-serif text-xl leading-relaxed text-slate-50">
+          「{{ tourStar.content }}」
+        </p>
+        <p v-if="tourStar.aiReply" class="mt-2 flex items-start gap-1.5 text-sm leading-relaxed text-slate-200">
+          <Sparkles class="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#ebd7a7]" />
+          <span class="line-clamp-2">{{ tourStar.aiReply }}</span>
+        </p>
       </section>
     </Transition>
 

@@ -1,11 +1,16 @@
 <script setup>
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { ChevronDown, LogOut, Monitor, Orbit, ShieldCheck, Sparkles, UserRound, Volume2, VolumeX } from '@lucide/vue'
+import { ChevronDown, Compass, LogOut, Monitor, Orbit, ShieldCheck, Sparkles, UserRound, Volume2, VolumeX } from '@lucide/vue'
 import BrandLogo from './BrandLogo.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useStarStore } from '@/stores/stars'
 import { useUiStore } from '@/stores/ui'
+
+const props = defineProps({
+  tourActive: { type: Boolean, default: false },
+})
+const emit = defineEmits(['toggle-tour'])
 
 const router = useRouter()
 const auth = useAuthStore()
@@ -76,6 +81,21 @@ function logout() {
       >
         <Monitor class="h-4 w-4 text-amber-200/90" />
         <span class="hidden sm:inline">大屏</span>
+      </button>
+
+      <button
+        class="glass flex h-9 items-center gap-1 rounded-full px-2.5 text-xs transition sm:h-10 sm:gap-1.5 sm:px-3.5 sm:text-sm"
+        :class="
+          props.tourActive
+            ? 'border-[#ebd7a7]/60 bg-[#ebd7a7]/15 text-[#fff4d4] shadow-[0_0_24px_-6px_rgba(235,215,167,0.55)]'
+            : 'text-slate-200 hover:text-white'
+        "
+        :title="props.tourActive ? '退出星海飞船巡航' : '开启星海飞船第一视角巡航'"
+        :aria-pressed="props.tourActive"
+        @click="emit('toggle-tour')"
+      >
+        <Compass class="h-4 w-4 text-[#ebd7a7]" :class="props.tourActive && 'animate-spin'" :style="props.tourActive ? { animationDuration: '7s' } : undefined" />
+        <span class="hidden sm:inline">{{ props.tourActive ? '巡航中' : '星海巡航' }}</span>
       </button>
 
       <button
