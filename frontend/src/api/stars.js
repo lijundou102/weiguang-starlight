@@ -25,3 +25,6 @@ export const createComment = (starId, content) => http.post(`/stars/${starId}/co
 
 /** 删除留言（评论作者 / 星主 / ADMIN） */
 export const deleteComment = (starId, commentId) => http.del(`/stars/${starId}/comments/${commentId}`)
+
+/** 探索指定星星的双星灵魂共鸣 */
+export const getResonance = (id) => http.get(`/stars/${id}/resonance`)

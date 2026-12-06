@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client'
 import prisma from '../lib/prisma.js'
-import { analyzeStar, moderateComment } from './ai.service.js'
+import { analyzeStar, moderateComment, selectResonantStar } from './ai.service.js'
 import { assignOrFormConstellation } from './constellation.service.js'
 import { broadcast } from './sse.service.js'
 import { randomSpherePosition } from '../utils/sphere.js'
@@ -142,8 +142,125 @@ export async function createStar(userId, content) {
   // 自动归座或满 5 颗触发 AI 新建星座
   const { constellation } = await assignOrFormConstellation(created)
   const serialized = serializeStar({ ...created, constellation })
-  broadcast('star:new', serialized)
-  return { ...serialized, aiFallback }
+
+  // 双星灵魂共鸣匹配（5s 超时 + 本地无缝降级，绝不阻塞发星或抛错）
+  const resonance = await findResonantStar(created).catch((err) => {
+    console.warn('[star.service] findResonantStar failed silently:', err.message)
+    return null
+  })
+
+  broadcast('star:new', {
+    ...serialized,
+    resonanceTargetId: resonance?.star?.id ?? null,
+  })
+  return { ...serialized, aiFallback, resonance }
+}
+
+// ---------------- 双星灵魂共鸣（多维特征预筛 + AI 精选） ----------------
+
+const STOP_CHARS = new Set(
+  '的了在我是有也很和就都一个这那啊呢吧吗呀着过到说看把被给让会要能去来又还很太真好吗，。！？、；：""\'\'（）()【】[]…—-~～· \t\n\r'.split(''),
+)
+
+function extractTokens(text = '') {
+  const cleaned = String(text)
+    .toLowerCase()
+    .replace(/[^\u4e00-\u9fa5a-z0-9]/g, '')
+  const tokens = new Set()
+  for (const m of cleaned.match(/[a-z0-9]{2,}/g) || []) tokens.add(m)
+  const zh = cleaned.replace(/[a-z0-9]/g, '')
+  for (let i = 0; i < zh.length - 1; i++) {
+    const a = zh[i]
+    const b = zh[i + 1]
+    if (!STOP_CHARS.has(a) && !STOP_CHARS.has(b)) {
+      tokens.add(a + b)
+    }
+  }
+  return tokens
+}
+
+function scoreCandidate(source, sourceTokens, candidate, recencyRank, totalCount) {
+  let score = 0
+  if (source.themeTag && source.themeTag === candidate.themeTag) score += 38
+  if (source.emotion && source.emotion === candidate.emotion) score += 26
+
+  const candTokens = extractTokens(candidate.content)
+  if (sourceTokens.size > 0 && candTokens.size > 0) {
+    let overlap = 0
+    for (const tk of sourceTokens) {
+      if (candTokens.has(tk)) overlap += 1
+    }
+    const union = sourceTokens.size + candTokens.size - overlap
+    const jaccard = union > 0 ? overlap / union : 0
+    score += Math.min(30, overlap * 9 + jaccard * 20)
+  }
+
+  const recencyBonus = totalCount > 1 ? ((totalCount - recencyRank) / totalCount) * 6 : 3
+  score += recencyBonus
+  return score
+}
+
+/**
+ * 为指定星星寻找最契合的共鸣双星：
+ * - 查询最近 25 颗非本星 APPROVED 星星（优先其他作者，全库仅同一作者时回退）
+ * - 多维特征打分取 Top 5，再交由 AI（5s 超时 + 本地降级）选出最佳 1 颗
+ */
+export async function findResonantStar(sourceStar) {
+  if (!sourceStar?.id) return null
+
+  const recent = await prisma.star.findMany({
+    where: {
+      status: 'APPROVED',
+      id: { not: sourceStar.id },
+    },
+    include: {
+      user: { select: { id: true, nickname: true } },
+    },
+    orderBy: { createdAt: 'desc' },
+    take: 25,
+  })
+  if (!recent.length) return null
+
+  const otherUsers = sourceStar.userId != null ? recent.filter((s) => s.userId !== sourceStar.userId) : recent
+  const pool = otherUsers.length ? otherUsers : recent
+
+  const sourceTokens = extractTokens(sourceStar.content)
+  const scored = pool
+    .map((cand, idx) => ({
+      ...cand,
+      _score: scoreCandidate(sourceStar, sourceTokens, cand, idx, pool.length),
+    }))
+    .sort((a, b) => b._score - a._score)
+
+  const top5 = scored.slice(0, 5)
+  const picked = await selectResonantStar(sourceStar, top5)
+  if (!picked) return null
+
+  const target = top5.find((c) => c.id === picked.targetStarId) || top5[0]
+  return {
+    star: {
+      id: target.id,
+      content: target.content,
+      emotion: target.emotion,
+      colorHex: target.colorHex,
+      themeTag: target.themeTag,
+      authorNickname: target.user?.nickname || '匿名星旅',
+      createdAt: target.createdAt,
+    },
+    similarityScore: picked.similarityScore,
+    reason: picked.reason,
+  }
+}
+
+export async function getStarResonance(starId) {
+  const star = await prisma.star.findUnique({
+    where: { id: starId },
+    include: { user: { select: { id: true, nickname: true } } },
+  })
+  if (!star || star.status !== 'APPROVED') {
+    throw new AppError(ErrorCode.NOT_FOUND, '星星不存在', 404)
+  }
+  return findResonantStar(star)
 }
 
 export async function encourageStar(userId, starId, presetId) {

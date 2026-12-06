@@ -10,6 +10,7 @@ import {
   deleteStar,
   encourageStar,
   getStarDetail,
+  getStarResonance,
   listApprovedStars,
 } from '../services/star.service.js'
 import { ENCOURAGEMENT_PRESETS, STAR_CONTENT_MAX } from '../constants/index.js'
@@ -33,8 +34,8 @@ router.get('/', async (req, res) => {
   success(res, await listApprovedStars())
 })
 
-// POST /api/stars —— 发布新星（含双层安全兜底，每 IP 每分钟最多 5 次）
-router.post('/', createStarLimiter, requireAuth, async (req, res) => {
+// POST /api/stars —— 发布新星（含双层安全兜底 + 双星灵魂共鸣；先鉴权后按用户限流，每用户每分钟最多 5 次）
+router.post('/', requireAuth, createStarLimiter, async (req, res) => {
   const content = typeof req.body?.content === 'string' ? req.body.content.trim() : ''
   if (!content) throw new AppError(ErrorCode.BAD_REQUEST, '内容不能为空', 400)
   if (content.length > STAR_CONTENT_MAX) {
@@ -42,6 +43,11 @@ router.post('/', createStarLimiter, requireAuth, async (req, res) => {
   }
   const result = await createStar(req.user.id, content)
   success(result.blocked ? res : res.status(201), result)
+})
+
+// GET /api/stars/:id/resonance —— 公开探索双星灵魂共鸣
+router.get('/:id/resonance', async (req, res) => {
+  success(res, await getStarResonance(parseId(req.params.id, '星星 id')))
 })
 
 // GET /api/stars/:id —— 单星详情（含 litByMe、comments 与 commentCount）
@@ -59,8 +65,8 @@ router.post('/:id/encourage', requireAuth, async (req, res) => {
   success(res, await encourageStar(req.user.id, parseId(req.params.id, '星星 id'), req.body?.presetId))
 })
 
-// POST /api/stars/:id/comments —— 发表实时留言（2~120 字，双层审核，每 IP 每分钟最多 12 次）
-router.post('/:id/comments', createCommentLimiter, requireAuth, async (req, res) => {
+// POST /api/stars/:id/comments —— 发表实时留言（2~120 字，双层审核；先鉴权后按用户限流，每用户每分钟最多 12 次）
+router.post('/:id/comments', requireAuth, createCommentLimiter, async (req, res) => {
   const content = typeof req.body?.content === 'string' ? req.body.content.trim() : ''
   if (content.length < 2 || content.length > 120) {
     throw new AppError(ErrorCode.BAD_REQUEST, '留言长度需为 2-120 字', 400)

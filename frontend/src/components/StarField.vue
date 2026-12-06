@@ -57,6 +57,7 @@ let renderer, composer, bloomPass, scene, camera, controls, raycaster, resizeObs
 let galaxyTilt, galaxyGroup, nebulaGroup, stardustPoints, stardustMat, quietStarsPoints
 let orbitGroup, bgOrbitsMesh, bgOrbitsMaterial
 let constellationGroup, pulseGroup, starGroup, fxGroup, meteorGroup, reticle
+let activeResonanceArc = null
 let frameId = 0
 let lastTime = 0
 let hovered = null
@@ -83,6 +84,12 @@ const textures = new Map()
 const tweens = []
 const tmpV = new THREE.Vector3()
 const tmpV2 = new THREE.Vector3()
+const tmpArcA = new THREE.Vector3()
+const tmpArcB = new THREE.Vector3()
+const tmpArcMid = new THREE.Vector3()
+const tmpArcCtrl = new THREE.Vector3()
+const tmpArcPt = new THREE.Vector3()
+const tmpArcTan = new THREE.Vector3()
 const tmpLocal = new THREE.Vector3()
 const tmpGalaxyWorld = new THREE.Vector3()
 const tmpBgColor = new THREE.Color()
@@ -982,6 +989,9 @@ function createSprite(star) {
 function removeSprite(id) {
   const s = sprites.get(id)
   if (!s) return
+  if (activeResonanceArc && (activeResonanceArc.fromId === id || activeResonanceArc.toId === id)) {
+    clearResonanceArc()
+  }
   sprites.delete(id)
   s.userData.removing = true
   if (hovered === s) hovered = null
@@ -1307,6 +1317,275 @@ function updateMeteors(dt) {
   }
 }
 
+// ---------------- 6.5 双星灵魂共鸣：3D 香槟金引力弧线 + 往返穿梭光点 ----------------
+const RESONANCE_ARC_SEGS = 48
+
+const RESONANCE_RIBBON_VERT = /* glsl */ `
+  attribute vec3 aTangent;
+  attribute float aSide;
+  attribute float aProgress;
+
+  uniform float uHalfWidth;
+
+  varying float vSide;
+  varying float vProgress;
+
+  void main() {
+    vSide = aSide;
+    vProgress = aProgress;
+    vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+    vec3 viewTangent = normalize((modelViewMatrix * vec4(aTangent, 0.0)).xyz);
+    vec3 viewDir = normalize(-mvPos.xyz);
+    vec3 sideDir = cross(viewDir, viewTangent);
+    float sLen = length(sideDir);
+    sideDir = sLen > 0.001 ? sideDir / sLen : vec3(0.0, 1.0, 0.0);
+    float taper = sin(aProgress * 3.14159265);
+    mvPos.xyz += sideDir * (aSide * uHalfWidth * (0.45 + 0.85 * taper));
+    gl_Position = projectionMatrix * mvPos;
+  }
+`
+
+const RESONANCE_RIBBON_FRAG = /* glsl */ `
+  precision highp float;
+
+  uniform float uTime;
+  uniform float uOpacity;
+  uniform float uDraw;
+
+  varying float vSide;
+  varying float vProgress;
+
+  void main() {
+    if (vProgress > uDraw) discard;
+    float edgeSoft = 1.0 - smoothstep(max(0.0, uDraw - 0.08), uDraw, vProgress);
+    float endFade = smoothstep(0.0, 0.08, vProgress) * smoothstep(1.0, 0.92, vProgress);
+    float core = exp(-vSide * vSide * 5.2);
+    float halo = exp(-vSide * vSide * 1.6) * 0.42;
+    float shimmer = 0.85 + 0.15 * sin(vProgress * 18.0 - uTime * 3.6);
+    vec3 gold = vec3(0.922, 0.843, 0.655);
+    vec3 bright = vec3(1.0, 0.965, 0.855);
+    vec3 col = mix(gold, bright, core * 0.72 + sin(vProgress * 3.14159265) * 0.28);
+    float alpha = (core * 0.85 + halo) * shimmer * (0.35 + 0.65 * endFade) * (0.4 + 0.6 * edgeSoft) * uOpacity;
+    if (alpha < 0.004) discard;
+    gl_FragColor = vec4(col * alpha, alpha);
+  }
+`
+
+function clearResonanceArc() {
+  if (!activeResonanceArc) return
+  const arc = activeResonanceArc
+  activeResonanceArc = null
+  if (fxGroup) {
+    fxGroup.remove(arc.line, arc.ribbon, arc.shuttleA, arc.shuttleB)
+  }
+  arc.line.geometry.dispose()
+  arc.line.material.dispose()
+  arc.ribbon.geometry.dispose()
+  arc.ribbon.material.dispose()
+  arc.shuttleA.material.dispose()
+  arc.shuttleB.material.dispose()
+}
+
+function showResonanceArc(fromStarId, toStarId, durationMs = 12000) {
+  if (!fxGroup || fromStarId == null || toStarId == null || fromStarId === toStarId) return false
+  const spA = sprites.get(fromStarId)
+  const spB = sprites.get(toStarId)
+  if (!spA || !spB) return false
+
+  clearResonanceArc()
+
+  // 1. 清晰香槟金发光中心线（THREE.QuadraticBezierCurve3 采样）
+  const linePositions = new Float32Array((RESONANCE_ARC_SEGS + 1) * 3)
+  const lineColors = new Float32Array((RESONANCE_ARC_SEGS + 1) * 3)
+  const cEnd = new THREE.Color('#ebd7a7')
+  const cMid = new THREE.Color('#fff6db')
+  const cTmp = new THREE.Color()
+  for (let i = 0; i <= RESONANCE_ARC_SEGS; i++) {
+    const u = i / RESONANCE_ARC_SEGS
+    const peak = Math.sin(u * Math.PI)
+    cTmp.copy(cEnd).lerp(cMid, peak)
+    lineColors[i * 3] = cTmp.r
+    lineColors[i * 3 + 1] = cTmp.g
+    lineColors[i * 3 + 2] = cTmp.b
+  }
+  const lineGeo = new THREE.BufferGeometry()
+  lineGeo.setAttribute('position', new THREE.BufferAttribute(linePositions, 3))
+  lineGeo.setAttribute('color', new THREE.BufferAttribute(lineColors, 3))
+  const lineMat = new THREE.LineBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    opacity: 0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  })
+  const line = new THREE.Line(lineGeo, lineMat)
+  line.frustumCulled = false
+
+  // 2. 柔和渐变发光光带（相机朝向光丝，高分屏与移动端均保持丝滑辉光感）
+  const vCount = (RESONANCE_ARC_SEGS + 1) * 2
+  const rPositions = new Float32Array(vCount * 3)
+  const rTangents = new Float32Array(vCount * 3)
+  const rSides = new Float32Array(vCount)
+  const rProgress = new Float32Array(vCount)
+  const rIndices = []
+  for (let i = 0; i <= RESONANCE_ARC_SEGS; i++) {
+    const u = i / RESONANCE_ARC_SEGS
+    rSides[i * 2] = -1
+    rSides[i * 2 + 1] = 1
+    rProgress[i * 2] = u
+    rProgress[i * 2 + 1] = u
+    if (i < RESONANCE_ARC_SEGS) {
+      const a0 = i * 2
+      rIndices.push(a0, a0 + 2, a0 + 1, a0 + 1, a0 + 2, a0 + 3)
+    }
+  }
+  const ribbonGeo = new THREE.BufferGeometry()
+  ribbonGeo.setAttribute('position', new THREE.BufferAttribute(rPositions, 3))
+  ribbonGeo.setAttribute('aTangent', new THREE.BufferAttribute(rTangents, 3))
+  ribbonGeo.setAttribute('aSide', new THREE.BufferAttribute(rSides, 1))
+  ribbonGeo.setAttribute('aProgress', new THREE.BufferAttribute(rProgress, 1))
+  ribbonGeo.setIndex(rIndices)
+  const ribbonMat = new THREE.ShaderMaterial({
+    vertexShader: RESONANCE_RIBBON_VERT,
+    fragmentShader: RESONANCE_RIBBON_FRAG,
+    uniforms: {
+      uHalfWidth: { value: IS_MOBILE ? 1.55 : 1.25 },
+      uTime: { value: 0 },
+      uOpacity: { value: 0 },
+      uDraw: { value: 0 },
+    },
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+  })
+  const ribbon = new THREE.Mesh(ribbonGeo, ribbonMat)
+  ribbon.frustumCulled = false
+
+  // 3. 2 颗沿弧线往返穿梭的金色光点粒子
+  const pTex = pulseTexture()
+  const shuttleA = new THREE.Sprite(glowMaterial(pTex, { color: CHAMPAGNE_BRIGHT.clone(), opacity: 0 }))
+  const shuttleB = new THREE.Sprite(glowMaterial(pTex, { color: CHAMPAGNE_GOLD.clone(), opacity: 0 }))
+  shuttleA.scale.setScalar(5.2)
+  shuttleB.scale.setScalar(4.4)
+
+  fxGroup.add(line, ribbon, shuttleA, shuttleB)
+  activeResonanceArc = {
+    fromId: fromStarId,
+    toId: toStarId,
+    startTime: performance.now(),
+    duration: Math.max(2500, durationMs),
+    curve: new THREE.QuadraticBezierCurve3(spA.position.clone(), new THREE.Vector3(), spB.position.clone()),
+    line,
+    ribbon,
+    shuttleA,
+    shuttleB,
+  }
+
+  // 双星同时泛起金色微光涟漪
+  spawnRipple(spA.position, '#ebd7a7', 0.9)
+  spawnRipple(spB.position, '#ebd7a7', 1.15)
+  updateResonanceArc(performance.now(), 0)
+  return true
+}
+
+function updateResonanceArc(now, t) {
+  if (!activeResonanceArc) return
+  const arc = activeResonanceArc
+  const spA = sprites.get(arc.fromId)
+  const spB = sprites.get(arc.toId)
+  if (!spA || !spB) {
+    clearResonanceArc()
+    return
+  }
+
+  const elapsed = now - arc.startTime
+  if (elapsed >= arc.duration) {
+    clearResonanceArc()
+    return
+  }
+
+  const fadeIn = smoothstep(0, 650, elapsed)
+  const fadeOut = 1 - smoothstep(Math.max(650, arc.duration - 1400), arc.duration, elapsed)
+  const alpha = fadeIn * fadeOut
+  const drawProgress = easeOutCubic(Math.min(1, elapsed / 950))
+
+  // 动态计算优雅拱起控制点：星系模式下沿径向与上方抬起，星图模式下沿正面向镜头轻柔拱起
+  tmpArcA.copy(spA.position)
+  tmpArcB.copy(spB.position)
+  const dist = Math.max(12, tmpArcA.distanceTo(tmpArcB))
+  tmpArcMid.addVectors(tmpArcA, tmpArcB).multiplyScalar(0.5)
+
+  tmpV.copy(tmpArcMid)
+  if (tmpV.lengthSq() < 1e-4) tmpV.set(0, 1, 0)
+  else tmpV.normalize()
+
+  // 星系拱起向量
+  const gxX = tmpV.x * (dist * 0.22)
+  const gxY = tmpV.y * (dist * 0.22) + dist * 0.2 + 12
+  const gxZ = tmpV.z * (dist * 0.22)
+  // 星图拱起向量（向镜头前方与上方微拱）
+  const mpX = 0
+  const mpY = dist * 0.14 + 6
+  const mpZ = dist * 0.24 + 10
+
+  const mapMix = smoothstep(0.25, 0.85, mapMorph)
+  tmpArcCtrl.set(
+    tmpArcMid.x + THREE.MathUtils.lerp(gxX, mpX, mapMix),
+    tmpArcMid.y + THREE.MathUtils.lerp(gxY, mpY, mapMix),
+    tmpArcMid.z + THREE.MathUtils.lerp(gxZ, mpZ, mapMix),
+  )
+
+  arc.curve.v0.copy(tmpArcA)
+  arc.curve.v1.copy(tmpArcCtrl)
+  arc.curve.v2.copy(tmpArcB)
+
+  const linePos = arc.line.geometry.attributes.position
+  const ribPos = arc.ribbon.geometry.attributes.position
+  const ribTan = arc.ribbon.geometry.attributes.aTangent
+
+  for (let i = 0; i <= RESONANCE_ARC_SEGS; i++) {
+    const u = i / RESONANCE_ARC_SEGS
+    arc.curve.getPoint(u, tmpArcPt)
+    arc.curve.getTangent(u, tmpArcTan)
+    linePos.setXYZ(i, tmpArcPt.x, tmpArcPt.y, tmpArcPt.z)
+    const i0 = i * 2
+    ribPos.setXYZ(i0, tmpArcPt.x, tmpArcPt.y, tmpArcPt.z)
+    ribPos.setXYZ(i0 + 1, tmpArcPt.x, tmpArcPt.y, tmpArcPt.z)
+    ribTan.setXYZ(i0, tmpArcTan.x, tmpArcTan.y, tmpArcTan.z)
+    ribTan.setXYZ(i0 + 1, tmpArcTan.x, tmpArcTan.y, tmpArcTan.z)
+  }
+  linePos.needsUpdate = true
+  ribPos.needsUpdate = true
+  ribTan.needsUpdate = true
+
+  arc.line.geometry.setDrawRange(0, Math.max(2, Math.round(drawProgress * RESONANCE_ARC_SEGS) + 1))
+  arc.line.material.opacity = 0.86 * alpha
+
+  arc.ribbon.material.uniforms.uTime.value = t
+  arc.ribbon.material.uniforms.uOpacity.value = 0.92 * alpha
+  arc.ribbon.material.uniforms.uDraw.value = drawProgress
+
+  // 2 颗金色光点粒子沿弧线往返穿梭（相向 ping-pong 运动）
+  const cycleA = (elapsed / 2600) % 2
+  const uA = easeInOutSine(cycleA <= 1 ? cycleA : 2 - cycleA)
+  const cycleB = ((elapsed + 1300) / 2600) % 2
+  const uB = easeInOutSine(cycleB <= 1 ? 1 - cycleB : cycleB - 1)
+
+  const showShuttle = drawProgress > 0.35
+  arc.shuttleA.visible = showShuttle
+  arc.shuttleB.visible = showShuttle
+  if (showShuttle) {
+    arc.curve.getPoint(Math.min(uA, drawProgress), arc.shuttleA.position)
+    arc.curve.getPoint(Math.min(uB, drawProgress), arc.shuttleB.position)
+    const shuttleAlpha = smoothstep(0.35, 0.85, drawProgress) * alpha
+    arc.shuttleA.material.opacity = 0.98 * shuttleAlpha
+    arc.shuttleB.material.opacity = 0.88 * shuttleAlpha
+    arc.shuttleA.scale.setScalar(5.0 + Math.sin(t * 4.5) * 0.8)
+    arc.shuttleB.scale.setScalar(4.2 + Math.cos(t * 4.5) * 0.7)
+  }
+}
+
 // ---------------- 7. 相机控制与双态转场运镜 ----------------
 function cancelCameraTween() {
   if (!cameraTween) return
@@ -1436,7 +1715,7 @@ function resetView() {
   )
 }
 
-defineExpose({ focusStar, focusConstellation, resetView })
+defineExpose({ focusStar, focusConstellation, resetView, showResonanceArc, clearResonanceArc })
 
 // 监听星图模式切换：按三拍节奏触发相机丝滑移向正交感星图平面 / 返回星系俯瞰视角
 watch(
@@ -1761,6 +2040,7 @@ function animate(now) {
 
   updateHover(dt)
   updateMeteors(dt)
+  updateResonanceArc(now, t)
 
   if (cameraTween) camera.lookAt(controls.target)
   else controls.update(dt)
@@ -1880,6 +2160,7 @@ watch(() => props.stars, syncStars, { deep: true })
 watch(() => props.constellations, syncConstellations, { deep: true })
 
 onBeforeUnmount(() => {
+  clearResonanceArc()
   cancelAnimationFrame(frameId)
   clearTimeout(resumeTimer)
   clearTimeout(meteorTimer)

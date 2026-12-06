@@ -61,7 +61,7 @@ export const useStarStore = defineStore('stars', () => {
 
   function upsert(star) {
     if (!star || star.id == null) return false
-    const { litByMe, comments, aiFallback, ...data } = star
+    const { litByMe, comments, aiFallback, resonance, resonanceTargetId, ...data } = star
     const i = stars.value.findIndex((s) => s.id === data.id)
     if (i >= 0) stars.value[i] = { ...stars.value[i], ...data }
     else stars.value.push(data)
@@ -254,6 +254,10 @@ export const useStarStore = defineStore('stars', () => {
     removeLocal(id)
   }
 
+  async function findResonance(id) {
+    return starsApi.getResonance(id)
+  }
+
   // ---------------- SSE ----------------
 
   function connectStream() {
@@ -355,6 +359,7 @@ export const useStarStore = defineStore('stars', () => {
     removeComment,
     publish,
     remove,
+    findResonance,
     connectStream,
     disconnectStream,
   }

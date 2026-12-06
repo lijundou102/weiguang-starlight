@@ -19,7 +19,7 @@ const publicUser = (u) => ({
 })
 const bad = (msg) => new AppError(ErrorCode.BAD_REQUEST, msg, 400)
 
-// POST /api/auth/guest —— 免注册昵称快速体验（每 IP 10 分钟最多 10 次）
+// POST /api/auth/guest —— 免注册昵称快速体验（每 IP 10 分钟最多 120 次，适配阶梯教室百人同网扫码）
 router.post('/guest', guestAuthLimiter, async (req, res) => {
   const nickname = typeof req.body?.nickname === 'string' ? req.body.nickname.trim() : ''
   if (nickname.length < 2 || nickname.length > 16) {

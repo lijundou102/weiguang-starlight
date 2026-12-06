@@ -185,9 +185,31 @@ async function onPublished(star) {
   starStore.clearSelection()
   await nextTick()
   field.value?.focusStar(star.id)
+  if (star.resonance?.star?.id) {
+    field.value?.showResonanceArc(star.id, star.resonance.star.id, 14000)
+  }
   playChime('birth')
   clearTimeout(receiptTimer)
   receiptTimer = setTimeout(() => (receipt.value = star), 1700)
+}
+
+function onShowResonanceArc({ fromId, toId }) {
+  if (fromId != null && toId != null) {
+    field.value?.showResonanceArc(fromId, toId, 12000)
+  }
+}
+
+async function onFlyToResonantStar(targetStarId) {
+  if (!targetStarId) return
+  clearTimeout(receiptTimer)
+  receipt.value = null
+  if (!starStore.stars.some((s) => s.id === targetStarId)) {
+    await starStore.fetchStars({ silent: true }).catch(() => {})
+  }
+  await nextTick()
+  playChime('select')
+  field.value?.focusStar(targetStarId)
+  starStore.select(targetStarId).catch((e) => ui.toast(e.message, 'error'))
 }
 
 function onBlocked(payload) {
@@ -290,11 +312,15 @@ function closeReceipt() {
       </p>
     </div>
 
-    <StarCard @close="starStore.clearSelection()" />
+    <StarCard
+      @close="starStore.clearSelection()"
+      @resonance-arc="onShowResonanceArc"
+      @fly-to-star="onFlyToResonantStar"
+    />
     <ConstellationDrawer @focus="onFocusConstellation" />
     <MicroActionDrawer @completed="onPublished" @blocked="onBlocked" />
     <ComposeModal @published="onPublished" @blocked="onBlocked" />
-    <ReceiptCard :star="receipt" @close="closeReceipt" />
+    <ReceiptCard :star="receipt" @close="closeReceipt" @fly-to-star="onFlyToResonantStar" />
     <CareModal />
     <AuthModal />
     <ToastHost />

@@ -1,13 +1,26 @@
 <script setup>
 import { computed, nextTick, ref, watch } from 'vue'
-import { Check, Clock, Heart, LoaderCircle, MessageCircle, Orbit, Send, Sparkles, Trash2, UserRound, X } from '@lucide/vue'
+import {
+  ArrowRight,
+  Check,
+  Clock,
+  Heart,
+  LoaderCircle,
+  MessageCircle,
+  Orbit,
+  Send,
+  Sparkles,
+  Trash2,
+  UserRound,
+  X,
+} from '@lucide/vue'
 import { useAuthStore } from '@/stores/auth'
 import { useStarStore } from '@/stores/stars'
 import { useUiStore } from '@/stores/ui'
 import { playChime } from '@/utils/sound'
 import { EMOTION_META, hexAlpha, relativeTime } from '@/utils/format'
 
-const emit = defineEmits(['close'])
+const emit = defineEmits(['close', 'resonance-arc', 'fly-to-star'])
 
 const auth = useAuthStore()
 const starStore = useStarStore()
@@ -29,6 +42,9 @@ const commentSending = ref(false)
 const deletingCommentId = ref(null)
 const commentListRef = ref(null)
 
+const resonanceData = ref(null)
+const resonanceLoading = ref(false)
+
 function canDeleteComment(c) {
   if (!auth.user || !star.value) return false
   return auth.isAdmin || c.author?.id === auth.user.id || star.value.author?.id === auth.user.id
@@ -46,8 +62,31 @@ watch(
   () => {
     confirming.value = false
     commentText.value = ''
+    resonanceData.value = null
+    resonanceLoading.value = false
   },
 )
+
+async function exploreResonance() {
+  if (!star.value || resonanceLoading.value) return
+  const currentId = star.value.id
+  resonanceLoading.value = true
+  try {
+    const res = await starStore.findResonance(currentId)
+    if (star.value?.id !== currentId) return
+    if (!res?.star) {
+      ui.toast('星空还在汇聚更多微光，稍后再来寻找共鸣吧', 'info')
+      return
+    }
+    resonanceData.value = res
+    playChime('select')
+    emit('resonance-arc', { fromId: currentId, toId: res.star.id })
+  } catch (e) {
+    ui.toast(e.message || '寻找共鸣双星失败，请稍后再试', 'error')
+  } finally {
+    if (star.value?.id === currentId) resonanceLoading.value = false
+  }
+}
 
 // 收到他人实时留言：自动滚动到底部并播放轻柔提示音
 watch(
@@ -202,6 +241,50 @@ async function confirmDelete() {
             <Heart class="h-3.5 w-3.5" :class="lit && 'fill-current'" /> 被点亮
             <span class="tabular-nums">{{ star.lightCount }}</span> 次
           </span>
+        </div>
+
+        <!-- 主动探索双星灵魂共鸣 -->
+        <div class="mt-3.5">
+          <button
+            class="flex w-full items-center justify-center gap-1.5 rounded-2xl border border-[#ebd7a7]/25 bg-[#ebd7a7]/[0.06] px-3.5 py-2 text-xs tracking-wider text-[#fff1cc] transition hover:border-[#ebd7a7]/50 hover:bg-[#ebd7a7]/15 active:scale-[0.99] disabled:opacity-60"
+            :disabled="resonanceLoading"
+            @click="exploreResonance"
+          >
+            <LoaderCircle v-if="resonanceLoading" class="h-3.5 w-3.5 animate-spin text-[#ebd7a7]" />
+            <Sparkles v-else class="h-3.5 w-3.5 text-[#ebd7a7]" />
+            <span>{{ resonanceLoading ? '正在星海感应同频微光…' : resonanceData ? '重新感应共鸣双星' : '寻找共鸣双星' }}</span>
+          </button>
+
+          <Transition name="fade">
+            <div
+              v-if="resonanceData?.star"
+              class="mt-2.5 rounded-2xl border border-[#ebd7a7]/30 bg-gradient-to-b from-[#ebd7a7]/[0.09] to-white/[0.02] p-3 text-xs"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <span class="flex items-center gap-1 font-medium text-[#fff1cc]">
+                  <Sparkles class="h-3 w-3 text-[#ebd7a7]" />
+                  {{ resonanceData.similarityScore }}% 灵魂契合
+                </span>
+                <span class="flex items-center gap-1 text-[11px] text-slate-400">
+                  <span
+                    class="h-1.5 w-1.5 rounded-full"
+                    :style="{ background: resonanceData.star.colorHex || '#ebd7a7' }"
+                  />
+                  {{ resonanceData.star.authorNickname || '匿名星旅' }}
+                </span>
+              </div>
+              <p class="mt-1 leading-relaxed text-[#ebd7a7]/90">{{ resonanceData.reason }}</p>
+              <p class="mt-1.5 line-clamp-2 rounded-xl bg-black/25 px-2.5 py-1.5 font-serif text-slate-200">
+                「{{ resonanceData.star.content }}」
+              </p>
+              <button
+                class="mt-2 flex items-center gap-1 text-[11px] font-medium text-[#fff4d4] transition hover:text-white"
+                @click="emit('fly-to-star', resonanceData.star.id)"
+              >
+                飞向 TA 的星 <ArrowRight class="h-3 w-3" />
+              </button>
+            </div>
+          </Transition>
         </div>
 
         <!-- 预设鼓励语 -->

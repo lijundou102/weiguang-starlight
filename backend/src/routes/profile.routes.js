@@ -13,7 +13,7 @@ router.get('/overview', async (req, res) => {
   success(res, await getProfileOverview(req.user.id, req.query.month))
 })
 
-// POST /api/profile/monthly-review（每 IP 每 5 分钟最多 5 次）
+// POST /api/profile/monthly-review（按用户每 5 分钟最多 5 次）
 router.post('/monthly-review', monthlyReviewLimiter, async (req, res) => {
   success(res, await createMonthlyReview(req.user.id, req.body?.month))
 })

@@ -2,7 +2,19 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import QRCode from 'qrcode'
-import { ArrowLeft, Maximize2, Minimize2, Orbit, QrCode, Sparkles, UserRound, Volume2, VolumeX } from '@lucide/vue'
+import {
+  ArrowLeft,
+  Maximize2,
+  MessageCircle,
+  Minimize2,
+  Orbit,
+  QrCode,
+  Sparkles,
+  UserRound,
+  Volume2,
+  VolumeX,
+  X,
+} from '@lucide/vue'
 import StarField from '@/components/StarField.vue'
 import BrandLogo from '@/components/BrandLogo.vue'
 import { useStarStore } from '@/stores/stars'
@@ -18,11 +30,16 @@ const ui = useUiStore()
 const field = ref(null)
 const isFullscreen = ref(false)
 const qrDataUrl = ref('')
+const qrLargeDataUrl = ref('')
+const qrModalOpen = ref(false)
 const spotlightStar = ref(null)
 const newConstellationBanner = ref(null)
+const commentBubbles = ref([])
 
 const MAX_QUEUE_LENGTH = 15
+const MAX_COMMENT_BUBBLES = 2
 const queue = []
+const bubbleTimers = new Map()
 let processing = false
 let spotlightTimer = null
 let constellationTimer = null
@@ -37,14 +54,29 @@ const spotlightEmotion = computed(() => EMOTION_META[spotlightStar.value?.emotio
 
 async function renderQr() {
   try {
-    qrDataUrl.value = await QRCode.toDataURL(qrTargetUrl.value, {
-      width: 176,
-      margin: 1,
-      color: { dark: '#0b1024', light: '#fff9ee' },
-    })
+    const [small, large] = await Promise.all([
+      QRCode.toDataURL(qrTargetUrl.value, {
+        width: 176,
+        margin: 1,
+        color: { dark: '#0b1024', light: '#fff9ee' },
+      }),
+      QRCode.toDataURL(qrTargetUrl.value, {
+        width: 440,
+        margin: 2,
+        color: { dark: '#0b1024', light: '#fff9ee' },
+      }),
+    ])
+    qrDataUrl.value = small
+    qrLargeDataUrl.value = large
   } catch (e) {
     console.warn('[BigScreen] QR render failed:', e)
   }
+}
+
+function getDynamicDwellMs(pendingCount) {
+  if (pendingCount > 8) return 2200
+  if (pendingCount > 3) return 3200
+  return 6000
 }
 
 async function processQueue() {
@@ -53,13 +85,17 @@ async function processQueue() {
 
   while (queue.length && mounted) {
     const star = queue.shift()
+    const dwellMs = getDynamicDwellMs(queue.length)
     await nextTick()
     field.value?.focusStar(star.id)
+    if (star.resonanceTargetId) {
+      field.value?.showResonanceArc(star.id, star.resonanceTargetId, dwellMs + 1200)
+    }
     playChime('birth')
     spotlightStar.value = star
 
     await new Promise((resolve) => {
-      spotlightTimer = setTimeout(resolve, 6000)
+      spotlightTimer = setTimeout(resolve, dwellMs)
     })
 
     if (!mounted) break
@@ -75,6 +111,53 @@ async function processQueue() {
   }
 
   processing = false
+}
+
+function pushCommentBubble(evt) {
+  const comment = evt?.comment
+  if (!comment?.id || !mounted) return
+  if (commentBubbles.value.some((b) => b.id === comment.id)) return
+
+  const bubble = {
+    id: comment.id,
+    nickname: comment.author?.nickname || '某同学',
+    content: comment.content,
+    starId: evt.starId,
+  }
+  commentBubbles.value.push(bubble)
+
+  // 最多同时堆叠 2 条，超出自动淘汰最旧项
+  while (commentBubbles.value.length > MAX_COMMENT_BUBBLES) {
+    const oldest = commentBubbles.value.shift()
+    if (oldest) {
+      clearTimeout(bubbleTimers.get(oldest.id))
+      bubbleTimers.delete(oldest.id)
+    }
+  }
+
+  const tid = setTimeout(() => {
+    commentBubbles.value = commentBubbles.value.filter((b) => b.id !== bubble.id)
+    bubbleTimers.delete(bubble.id)
+  }, 4000)
+  bubbleTimers.set(bubble.id, tid)
+}
+
+watch(
+  () => starStore.lastNewComment,
+  (evt) => {
+    if (evt?.comment) pushCommentBubble(evt)
+  },
+)
+
+function onKeydown(e) {
+  const tag = e.target?.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA') return
+  if (e.key === 'q' || e.key === 'Q') {
+    e.preventDefault()
+    qrModalOpen.value = !qrModalOpen.value
+  } else if (e.key === 'Escape' && qrModalOpen.value) {
+    qrModalOpen.value = false
+  }
 }
 
 watch(
@@ -127,6 +210,7 @@ onMounted(async () => {
   starStore.clearSelection()
   starStore.connectStream()
   document.addEventListener('fullscreenchange', onFullscreenChange)
+  window.addEventListener('keydown', onKeydown)
   await Promise.all([starStore.fetchStars(), starStore.fetchConstellations(), renderQr()])
 })
 
@@ -134,7 +218,10 @@ onBeforeUnmount(() => {
   mounted = false
   clearTimeout(spotlightTimer)
   clearTimeout(constellationTimer)
+  for (const tid of bubbleTimers.values()) clearTimeout(tid)
+  bubbleTimers.clear()
   document.removeEventListener('fullscreenchange', onFullscreenChange)
+  window.removeEventListener('keydown', onKeydown)
   starStore.setActiveConstellation(null)
   starStore.disconnectStream()
 })
@@ -169,6 +256,14 @@ onBeforeUnmount(() => {
           @click="starStore.toggleConstellations"
         >
           <Orbit class="h-4 w-4" />
+        </button>
+        <button
+          class="icon-btn h-8 w-8"
+          :class="qrModalOpen && 'text-[#ebd7a7]'"
+          title="放大二维码（快捷键 Q）"
+          @click="qrModalOpen = !qrModalOpen"
+        >
+          <QrCode class="h-4 w-4" />
         </button>
         <button
           class="icon-btn h-8 w-8"
@@ -256,6 +351,12 @@ onBeforeUnmount(() => {
           <span v-if="spotlightStar.constellation" class="chip">
             <Orbit class="h-3.5 w-3.5" /> {{ spotlightStar.constellation.name }}
           </span>
+          <span
+            v-if="spotlightStar.resonanceTargetId"
+            class="chip border-[#ebd7a7]/45 bg-[#ebd7a7]/10 text-[#fff1cc]"
+          >
+            <Sparkles class="h-3 w-3 text-[#ebd7a7]" /> 灵魂共鸣连线
+          </span>
         </div>
 
         <p class="mt-5 font-serif text-2xl leading-relaxed text-slate-50">
@@ -283,8 +384,36 @@ onBeforeUnmount(() => {
       </section>
     </Transition>
 
-    <!-- 右下角扫码点亮卡片 -->
-    <aside class="glass fixed bottom-7 right-7 z-30 flex items-center gap-4 rounded-3xl p-4">
+    <!-- 左下角实时留言柔光气泡（最多同时堆叠 2 条，4 秒自动淡出，绝不遮挡主视觉） -->
+    <div
+      class="pointer-events-none fixed left-8 z-30 flex max-w-[min(420px,calc(100vw-4rem))] flex-col gap-2 transition-all duration-500"
+      :class="spotlightStar ? 'bottom-[348px]' : 'bottom-10'"
+    >
+      <TransitionGroup name="fade">
+        <div
+          v-for="b in commentBubbles"
+          :key="b.id"
+          class="glass flex items-center gap-2.5 rounded-full border-amber-200/20 bg-slate-950/60 px-4 py-2 text-xs text-slate-200 shadow-[0_0_28px_-8px_rgba(235,215,167,0.4)]"
+        >
+          <MessageCircle class="h-3.5 w-3.5 shrink-0 text-[#ebd7a7]" />
+          <span class="truncate">
+            <strong class="font-medium text-amber-100">{{ b.nickname }}</strong>
+            <span class="text-slate-400"> 回应了一颗星：</span>
+            <span class="text-slate-100">{{ b.content }}</span>
+          </span>
+        </div>
+      </TransitionGroup>
+    </div>
+
+    <!-- 右下角扫码点亮卡片（点击或按 Q 键一键放大） -->
+    <aside
+      role="button"
+      tabindex="0"
+      title="点击或按 Q 放大二维码"
+      class="glass fixed bottom-7 right-7 z-30 flex cursor-pointer items-center gap-4 rounded-3xl p-4 transition duration-300 hover:border-[#ebd7a7]/45 hover:shadow-[0_0_36px_-10px_rgba(235,215,167,0.45)]"
+      @click="qrModalOpen = true"
+      @keydown.enter="qrModalOpen = true"
+    >
       <div class="h-28 w-28 shrink-0 overflow-hidden rounded-2xl bg-[#fff9ee] p-1.5 shadow-inner">
         <img v-if="qrDataUrl" :src="qrDataUrl" alt="扫码点亮一颗星" class="h-full w-full object-contain" />
         <div v-else class="flex h-full w-full items-center justify-center text-slate-700">
@@ -298,8 +427,53 @@ onBeforeUnmount(() => {
         <p class="mt-1.5 text-xs leading-relaxed text-slate-300">
           扫码写下小善意 · 现场点亮一颗星
         </p>
-        <p class="mt-2 truncate text-[10px] text-slate-500" :title="qrTargetUrl">{{ qrTargetUrl }}</p>
+        <p class="mt-1.5 truncate text-[10px] text-slate-500" :title="qrTargetUrl">{{ qrTargetUrl }}</p>
+        <p class="mt-1 text-[10px] tracking-wider text-[#ebd7a7]/70">点击或按 Q 放大二维码</p>
       </div>
     </aside>
+
+    <!-- 居中超大高清二维码毛玻璃蒙层（适配大班阶梯教室后排扫码） -->
+    <Transition name="fade">
+      <div
+        v-if="qrModalOpen"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-6 backdrop-blur-md"
+        @click.self="qrModalOpen = false"
+      >
+        <div
+          class="glass relative flex w-full max-w-lg flex-col items-center rounded-[2rem] border-[#ebd7a7]/30 px-8 py-9 text-center shadow-[0_0_120px_-20px_rgba(235,215,167,0.45)]"
+        >
+          <button
+            class="icon-btn absolute right-5 top-5"
+            aria-label="关闭二维码"
+            @click="qrModalOpen = false"
+          >
+            <X class="h-5 w-5" />
+          </button>
+
+          <div class="flex items-center gap-2 font-serif text-2xl tracking-[0.18em] text-amber-50 sm:text-3xl">
+            <Sparkles class="h-6 w-6 text-[#ebd7a7]" />
+            微信 / 浏览器扫码点亮此刻的星
+          </div>
+          <p class="mt-2 text-sm text-slate-300">无需注册 · 写下今天的一件小善意，即刻飞入现场星空</p>
+
+          <div
+            class="mt-6 flex h-72 w-72 items-center justify-center overflow-hidden rounded-3xl bg-[#fff9ee] p-4 shadow-[0_0_60px_-10px_rgba(255,244,212,0.55)] sm:h-80 sm:w-80"
+          >
+            <img
+              v-if="qrLargeDataUrl || qrDataUrl"
+              :src="qrLargeDataUrl || qrDataUrl"
+              alt="大屏扫码点亮"
+              class="h-full w-full object-contain"
+            />
+            <QrCode v-else class="h-20 w-20 text-slate-700" />
+          </div>
+
+          <div class="mt-6 max-w-full truncate rounded-full border border-white/10 bg-white/[0.05] px-5 py-2 font-mono text-sm text-[#ebd7a7]">
+            {{ qrTargetUrl }}
+          </div>
+          <p class="mt-3 text-xs tracking-wider text-slate-400">按 Q、Esc 或点击空白处关闭</p>
+        </div>
+      </div>
+    </Transition>
   </main>
 </template>

@@ -436,7 +436,7 @@ async function main() {
     const firstFiveOk = rlResponses.slice(0, 5).every((x) => x.status === 200 && x.json.code === 0)
     const sixth = rlResponses[5]
     check(
-      'IP 速率限制生效：超限返回 HTTP 429 与 { code: 42900, message: "操作太频繁啦，请稍作片刻再试" }',
+      '速率限制生效：单用户超限返回 HTTP 429 与 { code: 42900, message: "操作太频繁啦，请稍作片刻再试" }',
       firstFiveOk &&
         sixth?.status === 429 &&
         sixth?.json?.code === 42900 &&
@@ -444,11 +444,90 @@ async function main() {
         Boolean(sixth?.retryAfter),
       JSON.stringify(sixth),
     )
+
+    console.log('\n[11. per-user rate limit (same IP) & AI dual-star resonance]')
+    // 同一 IP 下两个不同用户：用户 A 连续发星触发 429 后，用户 B 同 IP 发星不受任何影响
+    const guestA = await fetch(`${rlBase}/auth/guest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nickname: '校园同网同学A' }),
+    }).then((r) => r.json())
+    const guestB = await fetch(`${rlBase}/auth/guest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nickname: '校园同网同学B' }),
+    }).then((r) => r.json())
+    const tokenA = guestA.data?.token
+    const tokenB = guestB.data?.token
+
+    const aRes = []
+    for (let i = 0; i < 6; i++) {
+      const resp = await fetch(`${rlBase}/stars`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({ content: `校园同网测试微光A_${i}_${Date.now()}，今天图书馆阳光很温暖` }),
+      })
+      aRes.push({ status: resp.status, json: await resp.json() })
+    }
+    const bResp = await fetch(`${rlBase}/stars`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenB}` },
+      body: JSON.stringify({ content: `校园同网测试微光B_${Date.now()}，陌生同学顺手帮我扶住了门` }),
+    })
+    const bJson = await bResp.json()
+    check(
+      '校园网同 IP 防误杀：用户 A 发星触发 429 后，同 IP 用户 B 仍可正常发星',
+      aRes.slice(0, 5).every((x) => x.status === 201 && x.json.code === 0) &&
+        aRes[5]?.status === 429 &&
+        aRes[5]?.json?.code === 42900 &&
+        bResp.status === 201 &&
+        bJson.code === 0,
+      JSON.stringify({ a6: aRes[5], bStatus: bResp.status, bCode: bJson.code }),
+    )
+
+    const bStar = bJson.data
+    const resMatch = bStar?.resonance
+    check(
+      'POST /api/stars 返回有效双星灵魂共鸣 resonance（82~98 分 + 共鸣理由 + 非本星）',
+      Boolean(resMatch?.star?.id) &&
+        resMatch.star.id !== bStar.id &&
+        Number.isInteger(resMatch.similarityScore) &&
+        resMatch.similarityScore >= 82 &&
+        resMatch.similarityScore <= 98 &&
+        typeof resMatch.reason === 'string' &&
+        resMatch.reason.length >= 8,
+      JSON.stringify(resMatch),
+    )
   } finally {
     await new Promise((resolve) => rlServer.close(resolve))
     if (prevDisable === undefined) delete process.env.DISABLE_RATE_LIMIT
     else process.env.DISABLE_RATE_LIMIT = prevDisable
   }
+
+  // 验证公开 GET /api/stars/:id/resonance 与 SSE star:new 附带 resonanceTargetId
+  const sseStarNew = sse.events.find((e) => e.event === 'star:new' && e.data?.id === star?.id)
+  check(
+    'SSE star:new 载荷附带 resonanceTargetId',
+    sseStarNew !== undefined &&
+      (sseStarNew.data?.resonanceTargetId === null || typeof sseStarNew.data?.resonanceTargetId === 'number'),
+    JSON.stringify({ resonanceTargetId: sseStarNew?.data?.resonanceTargetId }),
+  )
+
+  const pubRes = await api('GET', `/stars/${targetStar.id}/resonance`)
+  const pubMatch = pubRes.json.data
+  check(
+    'GET /api/stars/:id/resonance 公开返回有效共鸣双星',
+    pubRes.status === 200 &&
+      pubRes.json.code === 0 &&
+      Boolean(pubMatch?.star?.id) &&
+      pubMatch.star.id !== targetStar.id &&
+      Number.isInteger(pubMatch.similarityScore) &&
+      pubMatch.similarityScore >= 82 &&
+      pubMatch.similarityScore <= 98 &&
+      typeof pubMatch.reason === 'string' &&
+      pubMatch.reason.length >= 8,
+    JSON.stringify(pubRes.json),
+  )
 
   sse.close()
   await prisma.$disconnect()

@@ -379,3 +379,122 @@ export async function moderateComment(content) {
     return { decision: 'SAFE', aiFallback: true }
   }
 }
+
+// ---------------- 双星灵魂共鸣：轻量 AI 匹配与本地高质量降级 ----------------
+
+const RESONANCE_SYSTEM_PROMPT = `你是「微光星空」的星轨共振师。给定一颗源星星与最多 5 颗候选星星，请从中挑选出与源星星在情感温度、生活画面或心灵触动上最契合的一颗，并写一句温柔的共鸣理由。
+
+请严格只输出一个 JSON 对象，不要包含任何额外说明：
+{
+  "targetStarId": 候选列表中的整数id,
+  "similarityScore": 82到98之间的整数,
+  "reason": "15-28个中文字的温柔共鸣理由，具象有画面感、不说教，例如：你们都在平凡日常里接住了陌生人的温柔"
+}`
+
+const RESONANCE_THEME_REASONS = {
+  学习成长: [
+    '你们都在默默赶路的日子里，把努力悄悄酿成了光',
+    '两份关于成长的小确幸，在深夜星轨上不期而遇',
+  ],
+  友人同行: [
+    '你们都在并肩前行的日常里，记住了同行者的温柔',
+    '两颗星都盛着友情的暖意，隔着夜空也能彼此照亮',
+  ],
+  校园烟火: [
+    '你们都在朴素的校园烟火里，拾起了让人心暖的细节',
+    '同样的生活微甜，让这两颗星在夜空里格外合拍',
+  ],
+  陌生善意: [
+    '你们都在平凡日常里接住了陌生人不经意的温柔',
+    '素昧平生的善意最动人，你们刚好都被世界轻轻托住',
+  ],
+  自我疗愈: [
+    '你们都学会在匆忙里停下来，温柔安放此刻的自己',
+    '两颗懂得自我安抚的心，在今晚的星海里同频呼吸',
+  ],
+  自然微光: [
+    '你们都曾抬头望向同一片温柔天色，把晚风存进心里',
+    '大自然写给校园的浪漫情书，刚好被你们同时读懂',
+  ],
+}
+
+const RESONANCE_EMOTION_REASONS = {
+  warm: '两份不动声色的暖意，在今晚的星系里刚好同频相遇',
+  calm: '你们都在喧嚣日常中，守护着同一份难得的宁静松弛',
+  joy: '两段轻快明媚的小确幸，隔着星海也在互相传递笑意',
+  hope: '两颗同样向着光奔跑的星，在夜空里默默为彼此打气',
+  touched: '你们都被细碎却真诚的瞬间轻轻击中，心意悄然共振',
+}
+
+function clampScore(val, fallback) {
+  const n = Math.round(Number(val))
+  if (Number.isFinite(n) && n >= 82 && n <= 98) return n
+  return fallback
+}
+
+function fallbackSelectResonance(sourceStar, topCandidates) {
+  const best = topCandidates[0]
+  const rawScore = Number(best._score || 0)
+  // 映射到 82~98 区间，确保区分度自然且合理
+  const deterministicOffset = ((sourceStar.id || 1) * 7 + (best.id || 1) * 13) % 5
+  const similarityScore = Math.max(82, Math.min(98, Math.round(82 + Math.min(12, rawScore / 7) + deterministicOffset)))
+
+  let reason
+  if (sourceStar.themeTag && sourceStar.themeTag === best.themeTag && RESONANCE_THEME_REASONS[sourceStar.themeTag]) {
+    const pool = RESONANCE_THEME_REASONS[sourceStar.themeTag]
+    reason = pool[(sourceStar.id + best.id) % pool.length]
+  } else if (sourceStar.emotion && sourceStar.emotion === best.emotion && RESONANCE_EMOTION_REASONS[sourceStar.emotion]) {
+    reason = RESONANCE_EMOTION_REASONS[sourceStar.emotion]
+  } else {
+    reason = '虽然故事不同，但你们都把今天的一点点好留在了星空里'
+  }
+
+  return {
+    targetStarId: best.id,
+    similarityScore,
+    reason,
+  }
+}
+
+/**
+ * 从 Top 5 候选中选出最契合的共鸣星（5 秒超时 + 无缝本地降级，绝不抛错）
+ * @returns {Promise<{ targetStarId: number, similarityScore: number, reason: string } | null>}
+ */
+export async function selectResonantStar(sourceStar, topCandidates = []) {
+  if (!topCandidates.length) return null
+  const fb = fallbackSelectResonance(sourceStar, topCandidates)
+  if (!isLLMEnabled()) {
+    return fb
+  }
+
+  try {
+    const candText = topCandidates
+      .map(
+        (c, i) =>
+          `${i + 1}. [id=${c.id} | 主题:${c.themeTag} | 情绪:${EMOTION_ZH[c.emotion] || c.emotion}] ${c.content}`,
+      )
+      .join('\n')
+    const userPrompt = `源星星 [主题:${sourceStar.themeTag} | 情绪:${EMOTION_ZH[sourceStar.emotion] || sourceStar.emotion}]：${sourceStar.content}\n\n候选星星：\n${candText}`
+
+    const parsed = await chatJSON(
+      [
+        { role: 'system', content: RESONANCE_SYSTEM_PROMPT },
+        { role: 'user', content: userPrompt },
+      ],
+      { temperature: 0.5 },
+      5000,
+    )
+
+    const validIds = new Set(topCandidates.map((c) => c.id))
+    const pickedId = Number(parsed?.targetStarId)
+    const targetStarId = validIds.has(pickedId) ? pickedId : fb.targetStarId
+    const similarityScore = clampScore(parsed?.similarityScore, fb.similarityScore)
+    const rawReason = typeof parsed?.reason === 'string' ? parsed.reason.trim().replace(/^["「『]|["」』]$/g, '') : ''
+    const reason = rawReason.length >= 10 && rawReason.length <= 42 ? rawReason : fb.reason
+
+    return { targetStarId, similarityScore, reason }
+  } catch (err) {
+    console.warn('[ai.service] LLM selectResonantStar failed, degrading to local fallback:', err.message)
+    return fb
+  }
+}
