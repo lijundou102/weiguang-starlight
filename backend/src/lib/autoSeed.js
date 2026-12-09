@@ -54,6 +54,23 @@ const STARS = [
 ]
 
 export async function autoSeedIfEmpty() {
+  // 启动时确保默认管理员账号 admin / admin123456 可用（仅更新 admin 密码与角色，绝不影响任何已有业务数据）
+  const defaultAdminPasswordHash = await bcrypt.hash('admin123456', 10)
+  await prisma.user.upsert({
+    where: { username: 'admin' },
+    update: {
+      passwordHash: defaultAdminPasswordHash,
+      role: 'ADMIN',
+    },
+    create: {
+      username: 'admin',
+      passwordHash: defaultAdminPasswordHash,
+      nickname: '星空守望者',
+      role: 'ADMIN',
+    },
+  })
+  console.log('[weiguang-backend] 管理员账号已初始化同步：admin（role=ADMIN）')
+
   if (process.env.AUTO_SEED_IF_EMPTY !== 'true') return
 
   const starCount = await prisma.star.count()
